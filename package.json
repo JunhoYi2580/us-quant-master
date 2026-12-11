@@ -1,0 +1,18 @@
+{
+  "name": "us-quant-jev-6-module",
+  "version": "1.0.0",
+  "description": "US QUANT JEV & 6-MODULE — Event-driven unattended US stock multi-AI daily live forward test engine",
+  "type": "module",
+  "main": "engine.js",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node engine.js",
+    "engine": "node engine.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.45.4"
+  }
+}
