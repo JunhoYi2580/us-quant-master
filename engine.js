@@ -9,7 +9,7 @@
 //   [STEP 0]  무인 자동 발동 기준 판독기 (Trigger Gate)
 //   [STEP 1]  게이트 통과 종목 최신 뉴스 수집
 //   [STEP 2]  Jev 정제 · 스코어링 (편향 없는 HVL / Put·Call Wall)
-//   [STEP 3·4] 6개 AI 모듈별 필터 검증 + 자동 분할 매매 집행
+//   [STEP 3·4] 6개 AI 모듈별 필터 검증 + 자동 분할 매매 집행 (진입 · 물타기 · 불타기 · 분할익절 · 트레일링 · 손절)
 //
 //  ※ 실제 증권사 주문은 전혀 발생하지 않는 "모의(페이퍼) 포워드 테스트"입니다.
 // =====================================================================
@@ -49,15 +49,101 @@ const RULES = {
   COOLING_HOURS: 3,         // 빅뉴스 냉각기
 };
 
-// 모듈별 진입 임계 점수와 페르소나 (ai_model 이름은 페르소나 라벨이며, 실제 추론은 GEMINI_API_KEY 로 수행)
+// 모듈별 성향 · 진입 필수조건 · 추매/익절/손절 규칙 (전략 간 차이를 크게 두는 핵심 설정)
+//  entry      : 이 조건을 만족하는 종목만 1차 진입 후보 (성향 필수조건)
+//  water      : 평단 대비 -% 물타기 단계 (단계마다 1회, split_water_pct 를 단계 수로 균등 분할, Put Wall 위에서만)
+//  pyramid    : 평단 대비 +% 불타기 단계 (단계마다 1회, split_pyramid_pct 균등 분할, HVL 위 & 비과열)
+//  partialTp  : { at: +%, pct: 보유 수량 중 매도 비율 } 1회 분할 익절
+//  fullTp     : +% 도달 시 전량 익절
+//  trail      : { pct: 고점 대비 -%, activateAt: 고점 수익률이 +% 이상 찍힌 뒤부터 작동 } 트레일링 스톱
+//  stop       : 평단 대비 -% 전량 손절
+//  reentry    : 전량 청산 후 당일 '다른 종목' 재진입 허용 여부 (같은 종목 당일 재진입은 전 모듈 금지)
 const MODULE_PROFILES = {
-  1: { threshold: 62, persona: '정석 밸런스형 퀀트. 추세·변동성·뉴스를 균형 있게 보고 극단적 급등락 종목은 피한다.' },
-  2: { threshold: 60, persona: '옵션 수급 스나이퍼. Put Wall 지지·Call Wall 근접·HVL 상향 돌파 같은 수급 타점을 최우선으로 본다.' },
-  3: { threshold: 68, persona: '선반영 논문 철벽방어형 회의론자. 이미 오른 호재는 선반영으로 보고 피하며, 건전한 눌림목에서만 진입한다.' },
-  4: { threshold: 60, persona: '시대 테마 & 불타기형. AI·반도체·원전·전력·우주·양자·크립토 테마의 상승 모멘텀을 추종한다.' },
-  5: { threshold: 63, persona: '스마트머니(13F) 복제형. 대형 기관이 많이 보유한 우량 대형주 위주로 안정적으로 진입한다.' },
-  6: { threshold: 60, persona: '악재-수급 괴리 역발상 사냥꾼. 악재 뉴스에도 가격이 버티거나 과매도된 종목을 노린다.' },
+  1: {
+    threshold: 62,
+    persona: '정석 밸런스형 퀀트. 추세·변동성·뉴스를 균형 있게 보고 극단적 급등락 종목은 피한다.',
+    entry: () => true,
+    entryDesc: '전 종목 대상, 균형 점수 상위',
+    water: [-3], pyramid: [2.5],
+    partialTp: { at: 4, pct: 50 }, fullTp: null,
+    trail: { pct: 2, activateAt: 4 },
+    stop: -6, reentry: true,
+  },
+  2: {
+    threshold: 60,
+    persona: '옵션 수급 스나이퍼. Put Wall 지지·Call Wall 근접·HVL 상향 돌파 같은 수급 구조 타점만 노리는 단타형이다.',
+    entry: (a) => a.nearWall || a.hvlBreakout,
+    entryDesc: 'Put/Call Wall 1.5% 이내 근접 또는 HVL 상향 돌파 종목만',
+    water: [], waterAtPutWall: true, pyramid: [], pyramidOnHvl: true,
+    partialTp: null, fullTp: 3, tpAtCallWall: true,
+    trail: null,
+    stop: -4, wallStop: true, reentry: true,
+  },
+  3: {
+    threshold: 68,
+    persona: '선반영 논문 철벽방어형 회의론자. 이미 오른 호재는 선반영으로 보고 피하며, 건전한 눌림목에서만 짧게 먹고 나온다.',
+    entry: (a) => a.isDip && !a.isPricedInRisk,
+    entryDesc: '눌림목(-1%~-4%) & 호재 선반영 아님',
+    water: [-1.5], pyramid: [],
+    partialTp: null, fullTp: 2.5,
+    trail: null,
+    stop: -3, reentry: false,
+  },
+  4: {
+    threshold: 60,
+    persona: '시대 테마 & 불타기형. AI·반도체·원전·전력·우주·양자·크립토 테마의 상승 모멘텀을 끝까지 추종한다.',
+    entry: (a) => a.isTheme && a.dp > 0,
+    entryDesc: '테마 섹터(AI·반도체·원전·전력·우주·양자·크립토) & 당일 상승 중',
+    water: [], pyramid: [2, 4],
+    partialTp: null, fullTp: null,
+    trail: { pct: 4, activateAt: 2 },
+    stop: -5, reentry: true,
+  },
+  5: {
+    threshold: 63,
+    persona: '스마트머니(13F) 복제형. 대형 기관이 많이 보유한 우량 대형주를 사서 웬만한 흔들림에는 버틴다.',
+    entry: (a) => SMART_MONEY_SET.has(a.symbol),
+    entryDesc: '기관 선호 대형주 목록(13F 근사) 안에서만',
+    water: [-4, -8], pyramid: [3],
+    partialTp: null, fullTp: 8,
+    trail: null,
+    stop: -12, reentry: false,
+  },
+  6: {
+    threshold: 60,
+    persona: '악재-수급 괴리 역발상 사냥꾼. 악재에도 가격이 버티는 종목을 사서 평균회귀 반등에서 판다.',
+    entry: (a) => a.dp < 0 && a.c >= a.putWall && (a.sentiment < 0 || a.dp <= -2),
+    entryDesc: '하락 중 & 악재(또는 -2% 이하)에도 Put Wall 위에서 버팀',
+    water: [-3, -6], pyramid: [],
+    partialTp: null, fullTp: 3, revertTp: true,
+    trail: null,
+    stop: -10, reentry: true,
+  },
 };
+
+// 대시보드 표시용 규칙 요약
+function profileSummary(id) {
+  const p = MODULE_PROFILES[id];
+  const add = [];
+  if (p.water.length) add.push(`물타기 ${p.water.map((v) => `${v}%`).join('·')} (Put Wall 위)`);
+  if (p.waterAtPutWall) add.push('물타기: Put Wall 터치 시 1회');
+  if (p.pyramid.length) add.push(`불타기 ${p.pyramid.map((v) => `+${v}%`).join('·')} (HVL 위·비과열)`);
+  if (p.pyramidOnHvl) add.push('불타기: HVL 상향 돌파 시 1회');
+  const tp = [];
+  if (p.partialTp) tp.push(`+${p.partialTp.at}%에서 ${p.partialTp.pct}% 분할익절`);
+  if (p.fullTp != null) tp.push(`+${p.fullTp}% 전량익절`);
+  if (p.tpAtCallWall) tp.push('Call Wall 터치 시 전량익절');
+  if (p.revertTp) tp.push('HVL 회귀(+1% 이상) 시 전량익절');
+  if (p.trail) tp.push(`고점 대비 -${p.trail.pct}% 트레일링(고점 +${p.trail.activateAt}% 이후)`);
+  return {
+    entry: p.entryDesc,
+    add: add.join(' / ') || '추가매집 없음',
+    takeProfit: tp.join(' / ') || '익절 없음 (리셋까지 보유)',
+    stop: `평단 ${p.stop}% 손절${p.wallStop ? ' / Put Wall -1% 이탈 즉시 손절' : ''}`,
+    reentry: p.reentry ? '청산 후 당일 다른 종목 재진입' : '청산 후 당일 재진입 없음',
+    threshold: p.threshold,
+  };
+}
 
 // 테마 판정용 섹터 키워드 (watchlist.sector 문자열에 포함되면 테마주)
 const THEME_SECTOR_KEYWORDS = ['semiconductor', 'ai', 'nuclear', 'power', 'quantum', 'space', 'crypto'];
@@ -110,6 +196,7 @@ const round = (v, d = 2) => Math.round(num(v) * 10 ** d) / 10 ** d;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const pctStr = (v) => `${v >= 0 ? '+' : ''}${round(v, 2).toFixed(2)}%`;
 const usd = (v) => `$${round(v, 2).toFixed(2)}`;
+const usdSigned = (v) => `${v < 0 ? '-' : '+'}$${Math.abs(round(v, 2)).toFixed(2)}`;
 
 function zonedParts(timeZone, date = new Date()) {
   const fmt = new Intl.DateTimeFormat('en-US', {
@@ -184,6 +271,9 @@ function normalizeModule(m) {
     shares: Math.trunc(num(m.shares)),
     avg_price_usd: num(m.avg_price_usd),
     roi_pct: num(m.roi_pct),
+    base_usd: num(m.base_usd),
+    realized_pnl_usd: num(m.realized_pnl_usd),
+    peak_price_usd: num(m.peak_price_usd),
     split_1st_pct: num(m.split_1st_pct),
     split_water_pct: num(m.split_water_pct),
     split_pyramid_pct: num(m.split_pyramid_pct),
@@ -356,6 +446,8 @@ function buildLlmPrompt(m, candidates) {
 
   return `너는 미국 주식 모의 포워드 테스트의 AI 매매 모듈 "${m.code_name} (${m.name})"이다.
 투자 성향: ${prof.persona}
+진입 필수조건: ${prof.entryDesc}
+이후 청산 규칙: ${(() => { const s = profileSummary(m.id); return `추매 ${s.add} | 익절 ${s.takeProfit} | 손절 ${s.stop}`; })()}
 방어 필터 상태: ${filters}
 보유 현금: ${usd(m.cash_usd)} (현재 0주 보유, 오늘 1차 신규 진입 1회 판단)
 아래 후보는 규칙 엔진이 1차로 거른 종목이다. 성향에 가장 맞는 1종목을 매수(BUY)하거나, 마땅치 않으면 관망(HOLD)하라.
@@ -454,19 +546,25 @@ async function dailyReset(modules, prevSessionDate, todayKst) {
   console.log(`\n🔄 [PRE-STEP] 데일리 리셋 시작 — 이전 세션: ${prevSessionDate || '(없음/최초 실행)'} → 오늘 세션: ${todayKst}`);
 
   // 1) 전일 스냅샷 (최초 실행 / 주말 세션이면 기록할 장이 없으므로 생략)
-  if (prevSessionDate && SKIP_WEEKEND_SESSIONS && isWeekendSessionKst(prevSessionDate)) {
+  if (prevSessionDate && prevSessionDate === todayKst) {
+    // 같은 날 수동 재리셋(last_reset_date 를 비우고 재실행) — 오늘 세션 성적은 내일 아침 리셋 때 기록해야 하므로 스냅샷 생략
+    console.log(`   ℹ 같은 날(${todayKst}) 수동 재리셋 — 성적 스냅샷 생략 (오늘 성적은 내일 아침에 기록)`);
+  } else if (prevSessionDate && SKIP_WEEKEND_SESSIONS && isWeekendSessionKst(prevSessionDate)) {
     console.log(`   ℹ 이전 세션 ${prevSessionDate}는 주말(미국장 없음) — 성적 스냅샷 생략`);
   } else if (prevSessionDate) {
     const held = modules.filter((m) => m.shares > 0);
+    const ctxLogsForSnapshot = await loadTodayLogs();
     const finalQuotes = held.length ? await fetchQuotes([...new Set(held.map((m) => m.holding_ticker))]) : new Map();
     const rows = modules.map((m) => {
-      let roi = m.shares > 0 ? m.roi_pct : 0;
+      // 보유분은 최종 시세로 평가, 0주는 실현손익만 반영
+      let roi = m.shares > 0 ? m.roi_pct : accountRoi(m, m.cash_usd, 0, 0);
       const q = finalQuotes.get(m.holding_ticker);
-      if (m.shares > 0 && q) roi = accountRoi(m.cash_usd, m.shares, m.avg_price_usd, q.c);
+      if (m.shares > 0 && q) roi = accountRoi(m, m.cash_usd, m.shares, q.c);
+      const tradedTickers = [...new Set(ctxLogsForSnapshot.filter((l) => l.module_id === m.id && l.action_type?.startsWith('BUY')).map((l) => l.ticker))];
       return {
         trade_date: prevSessionDate,
         module_id: m.id,
-        holding_ticker: m.shares > 0 ? m.holding_ticker : CASH_LABEL,
+        holding_ticker: m.shares > 0 ? m.holding_ticker : (tradedTickers.length ? `${tradedTickers.join('→')}(청산)` : CASH_LABEL),
         final_roi_pct: round(roi, 4),
       };
     });
@@ -477,11 +575,11 @@ async function dailyReset(modules, prevSessionDate, todayKst) {
     console.log('   ℹ 최초 실행 — 전일 스냅샷 생략');
   }
 
-  // 2) 6개 모듈 $1,000 현금관망 리셋 (필터·분할비율 설정은 유지)
+  // 2) 6개 모듈 시작 자본 현금관망 리셋 (필터·분할비율 설정은 유지)
   checkDb('modules 데일리 리셋',
     await supabase.from('modules').update({
-      cash_usd: START_CASH_USD, invested_usd: 0, holding_ticker: CASH_LABEL,
-      shares: 0, avg_price_usd: 0, roi_pct: 0,
+      cash_usd: START_CASH_USD, base_usd: START_CASH_USD, invested_usd: 0, holding_ticker: CASH_LABEL,
+      shares: 0, avg_price_usd: 0, roi_pct: 0, realized_pnl_usd: 0, peak_price_usd: 0,
     }).gte('id', 1));
 
   // 3) 전일 체결·냉각기 로그 전부 삭제
@@ -501,36 +599,40 @@ async function dailyReset(modules, prevSessionDate, todayKst) {
 // ---------------------------------------------------------------------
 // 8. 사전 작업 — 보유 계좌 실시간 평가 동기화
 // ---------------------------------------------------------------------
-// 계좌 수익률 = (현금 + 평가액 - 원금) / 원금, 원금 = 현금 + 평단×주수 (매도가 없으므로 = 당일 시작 자본)
-//  → START_CASH_USD 를 바꾼 당일에도 기존 보유분 수익률이 왜곡되지 않음
-// 모듈의 당일 시작 자본 (매도가 없으므로 현금 + 평단×주수 = 리셋 때 받은 자본)
-const moduleBase = (m) => m.cash_usd + m.shares * m.avg_price_usd;
+// 모듈의 당일 원금 (리셋 때 받은 자본, base_usd). 컬럼이 비어 있으면 현금 + 원가로 추정
+const moduleBase = (m) => (num(m.base_usd) > 0 ? num(m.base_usd) : m.cash_usd + m.shares * m.avg_price_usd);
 
-function accountRoi(cash, shares, avg, price) {
-  if (shares <= 0) return 0; // 0주 수익률 방어
-  const base = cash + shares * avg;
+// 계좌 수익률 = (현금 + 보유 평가액 - 원금) / 원금 → 실현손익 + 미실현손익 모두 반영
+//  0주 수익률 방어: 0주면 시세를 전혀 쓰지 않고 (현금 - 원금)만 반영 → 매매가 없었다면 정확히 0.00%
+function accountRoi(m, cash, shares, price) {
+  const base = moduleBase(m);
   if (base <= 0) return 0;
-  return ((cash + shares * price - base) / base) * 100;
+  const evalv = shares > 0 ? shares * price : 0;
+  return ((cash + evalv - base) / base) * 100;
 }
 
 async function syncHoldings(modules, quotes) {
   for (const m of modules) {
     if (m.shares <= 0) {
-      if (m.roi_pct !== 0 || m.invested_usd !== 0 || m.avg_price_usd !== 0) {
-        await updateModule(m.id, { roi_pct: 0, invested_usd: 0, avg_price_usd: 0, holding_ticker: CASH_LABEL }, '0주 정합성 보정');
-        Object.assign(m, { roi_pct: 0, invested_usd: 0, avg_price_usd: 0, holding_ticker: CASH_LABEL });
+      const roi = round(accountRoi(m, m.cash_usd, 0, 0), 4);
+      if (roi !== round(m.roi_pct, 4) || m.invested_usd !== 0 || m.avg_price_usd !== 0 || m.holding_ticker !== CASH_LABEL) {
+        const patch = { roi_pct: roi, invested_usd: 0, avg_price_usd: 0, peak_price_usd: 0, holding_ticker: CASH_LABEL };
+        await updateModule(m.id, patch, '0주 정합성 보정');
+        Object.assign(m, patch);
       }
       continue;
     }
     const q = quotes.get(m.holding_ticker);
     if (!q) { console.warn(`⚠ [SYNC] #${m.id} ${m.holding_ticker} 시세 없음 — 이전 평가 유지`); continue; }
     const invested = round(m.shares * q.c, 2);
-    const roi = round(accountRoi(m.cash_usd, m.shares, m.avg_price_usd, q.c), 4);
-    if (invested !== round(m.invested_usd, 2) || roi !== round(m.roi_pct, 4)) {
-      await updateModule(m.id, { invested_usd: invested, roi_pct: roi }, '실시간 평가');
-      m.invested_usd = invested; m.roi_pct = roi;
+    const roi = round(accountRoi(m, m.cash_usd, m.shares, q.c), 4);
+    const peak = round(Math.max(m.peak_price_usd || 0, q.c), 4);
+    if (invested !== round(m.invested_usd, 2) || roi !== round(m.roi_pct, 4) || peak !== round(m.peak_price_usd, 4)) {
+      await updateModule(m.id, { invested_usd: invested, roi_pct: roi, peak_price_usd: peak }, '실시간 평가');
+      m.invested_usd = invested; m.roi_pct = roi; m.peak_price_usd = peak;
     }
-    console.log(`   💼 #${m.id} ${m.holding_ticker} ${m.shares}주 @평단 ${usd(m.avg_price_usd)} → 현재 ${usd(q.c)} | 계좌 ${pctStr(roi)}`);
+    const gain = ((q.c - m.avg_price_usd) / m.avg_price_usd) * 100;
+    console.log(`   💼 #${m.id} ${m.holding_ticker} ${m.shares}주 @평단 ${usd(m.avg_price_usd)} → 현재 ${usd(q.c)} (${pctStr(gain)}) | 계좌 ${pctStr(roi)}`);
   }
 }
 
@@ -571,7 +673,8 @@ async function executeBuy(m, a, n, actionType, reason, ctx, jev) {
     avg_price_usd: round(newAvg, 4),
     holding_ticker: a.symbol,
     invested_usd: round(newShares * a.c, 2),
-    roi_pct: round(accountRoi(newCash, newShares, newAvg, a.c), 4),
+    peak_price_usd: round(m.shares > 0 ? Math.max(m.peak_price_usd || 0, a.c) : a.c, 4),
+    roi_pct: round(accountRoi(m, newCash, newShares, a.c), 4),
   };
   await updateModule(m.id, patch, actionType);
   Object.assign(m, patch);
@@ -587,10 +690,49 @@ async function executeBuy(m, a, n, actionType, reason, ctx, jev) {
   return true;
 }
 
+async function executeSell(m, a, n, actionType, reason, ctx) {
+  n = Math.min(Math.trunc(n), m.shares);
+  if (n <= 0) return false;
+  const proceeds = round(n * a.c, 2);
+  const pnl = round(n * (a.c - m.avg_price_usd), 2);
+  const newShares = m.shares - n;
+  const newCash = round(m.cash_usd + proceeds, 2);
+  const patch = {
+    cash_usd: newCash,
+    shares: newShares,
+    realized_pnl_usd: round((m.realized_pnl_usd || 0) + pnl, 2),
+    roi_pct: round(accountRoi(m, newCash, newShares, a.c), 4),
+    ...(newShares === 0
+      ? { holding_ticker: CASH_LABEL, avg_price_usd: 0, invested_usd: 0, peak_price_usd: 0 }
+      : { invested_usd: round(newShares * a.c, 2) }),
+  };
+  await updateModule(m.id, patch, actionType);
+  const gainPct = ((a.c - m.avg_price_usd) / m.avg_price_usd) * 100;
+  Object.assign(m, patch);
+
+  const row = {
+    module_id: m.id, ticker: a.symbol, action_type: actionType, shares: n,
+    price: round(a.c, 4), reason: `${reason} (실현손익 ${usdSigned(pnl)}, ${pctStr(gainPct)})`,
+    jev_score: a.jevScore, trigger_type: triggerText(a),
+  };
+  await insertLog(row);
+  ctx.logs.push({ ...row, created_at: new Date().toISOString() });
+  ctx.trades++;
+  console.log(`   🟦 #${m.id} ${actionType} ${a.symbol} ${n}주 @ ${usd(a.c)} (=${usd(proceeds)}, 실현 ${usdSigned(pnl)}) | 잔여 ${newShares}주 · 현금 ${usd(newCash)}`);
+  return true;
+}
+
 async function tryEntry(m, analyses, ctx) {
   const prof = MODULE_PROFILES[m.id];
+  const soldToday = new Set(ctx.logs.filter((l) => l.module_id === m.id && l.action_type?.startsWith('SELL')).map((l) => l.ticker));
+  if (soldToday.size && !prof.reentry) {
+    console.log(`   · #${m.id} 오늘 이미 청산 완료 — 이 모듈은 당일 재진입 없음`);
+    return;
+  }
   const scored = [];
   for (const a of analyses) {
+    if (soldToday.has(a.symbol)) continue;           // 같은 종목 당일 재진입 금지
+    if (!prof.entry(a)) continue;                    // 모듈 성향 필수조건
     if (a.c * 2 > m.cash_usd) continue;              // 최소 2주 매수 원칙
     const blocks = entryBlocks(m, a, ctx.logs);
     if (blocks.length) continue;
@@ -604,7 +746,7 @@ async function tryEntry(m, analyses, ctx) {
   const fits = scored.filter(({ a }) => a.c * 2 <= splitBudget);
   if (fits.length) scored.splice(0, scored.length, ...fits);
   if (!scored.length) {
-    console.log(`   · #${m.id} 신규 진입 후보 없음 (임계 ${prof.threshold}점)`);
+    console.log(`   · #${m.id} 신규 진입 후보 없음 (필수조건: ${prof.entryDesc} / 임계 ${prof.threshold}점)`);
     return;
   }
 
@@ -657,37 +799,90 @@ async function tryEntry(m, analyses, ctx) {
   await executeBuy(m, a, n, 'BUY_1ST', reason, ctx, a.jevScore);
 }
 
-async function tryAdd(m, a, ctx) {
-  if (!a) { console.log(`   · #${m.id} 보유종목 ${m.holding_ticker} 분석 데이터 없음 — 추가매집 점검 생략`); return; }
-  const gainPct = ((a.c - m.avg_price_usd) / m.avg_price_usd) * 100;
-  const doneToday = (type) => ctx.logs.some((l) => l.module_id === m.id && l.action_type === type);
+// 현재 포지션(마지막 1차 진입 이후)의 로그만 추출
+function positionLogs(logs, m) {
+  let start = -1;
+  logs.forEach((l, i) => { if (l.module_id === m.id && l.ticker === m.holding_ticker && l.action_type === 'BUY_1ST') start = i; });
+  return start < 0 ? [] : logs.slice(start).filter((l) => l.module_id === m.id && l.ticker === m.holding_ticker);
+}
 
-  // 물타기
-  if (m.split_water_pct > 0 && gainPct <= RULES.WATER_DROP_PCT && a.nearPutWall && !doneToday('BUY_WATER')) {
-    if (m.big_news_cooling_3h && (a.isBigNewsCrash || coolingActive(ctx.logs, m.id, a.symbol))) {
-      console.log(`   · #${m.id} 물타기 조건 충족했으나 빅뉴스 냉각기 — 보류`);
-    } else {
-      const n = Math.floor(Math.min(m.cash_usd, moduleBase(m) * (m.split_water_pct / 100)) / a.c);
+// 보유 모듈: 손절 → 익절 → 추매 순으로 점검, 실행 1회당 1건만 집행
+async function manageHolding(m, a, ctx) {
+  if (!a) { console.log(`   · #${m.id} 보유종목 ${m.holding_ticker} 분석 데이터 없음 — 청산·추매 점검 생략`); return; }
+  const p = MODULE_PROFILES[m.id];
+  const gain = ((a.c - m.avg_price_usd) / m.avg_price_usd) * 100;
+  const peak = Math.max(m.peak_price_usd || 0, a.c);
+  const peakGain = ((peak - m.avg_price_usd) / m.avg_price_usd) * 100;
+  const pos = positionLogs(ctx.logs, m);
+  const cnt = (type) => pos.filter((l) => l.action_type === type).length;
+  const head = `[청산·추매 점검: 평단 ${usd(m.avg_price_usd)} 대비 ${pctStr(gain)}] Jev ${a.jevScore} | 규칙엔진(${m.ai_model} 전략규칙)`;
+  const cooling = m.big_news_cooling_3h && (a.isBigNewsCrash || coolingActive(ctx.logs, m.id, a.symbol));
+
+  // 1) 손절
+  if (gain <= p.stop) {
+    return executeSell(m, a, m.shares, 'SELL_STOP', `${head}: 손절선 ${p.stop}% 도달 → 전량 손절`, ctx);
+  }
+  if (p.wallStop && a.c < a.putWall * 0.99) {
+    return executeSell(m, a, m.shares, 'SELL_STOP', `${head}: Put Wall ${usd(a.putWall)} -1% 이탈(수급 구조 붕괴) → 전량 손절`, ctx);
+  }
+
+  // 2) 익절
+  if (p.tpAtCallWall && gain > 0 && a.c >= a.callWall * 0.995) {
+    return executeSell(m, a, m.shares, 'SELL_TP', `${head}: Call Wall ${usd(a.callWall)} 터치 → 전량 익절`, ctx);
+  }
+  if (p.fullTp != null && gain >= p.fullTp) {
+    return executeSell(m, a, m.shares, 'SELL_TP', `${head}: 목표 +${p.fullTp}% 도달 → 전량 익절`, ctx);
+  }
+  if (p.revertTp && gain >= 1 && a.c >= a.hvl) {
+    return executeSell(m, a, m.shares, 'SELL_TP', `${head}: HVL ${usd(a.hvl)} 평균회귀 완료 → 전량 익절`, ctx);
+  }
+  if (p.partialTp && gain >= p.partialTp.at && cnt('SELL_PARTIAL') === 0) {
+    const n = Math.floor(m.shares * p.partialTp.pct / 100);
+    if (n >= 1 && n < m.shares) {
+      return executeSell(m, a, n, 'SELL_PARTIAL', `${head}: +${p.partialTp.at}% 도달 → 보유 ${p.partialTp.pct}% 분할 익절`, ctx);
+    }
+  }
+  if (p.trail && peakGain >= p.trail.activateAt && a.c <= peak * (1 - p.trail.pct / 100)) {
+    return executeSell(m, a, m.shares, 'SELL_TRAIL',
+      `${head}: 고점 ${usd(peak)}(+${peakGain.toFixed(2)}%) 대비 -${p.trail.pct}% 이탈 → 트레일링 스톱 전량 매도`, ctx);
+  }
+
+  // 3) 물타기
+  if (m.split_water_pct > 0 && !cooling) {
+    const stages = p.water.length || (p.waterAtPutWall ? 1 : 0);
+    const done = cnt('BUY_WATER');
+    const lvl = p.water[done];
+    const hit = p.water.length
+      ? (lvl != null && gain <= lvl && a.c >= a.putWall)
+      : (p.waterAtPutWall && done === 0 && gain < 0 && a.nearPutWall);
+    if (hit) {
+      const n = Math.floor(Math.min(m.cash_usd, moduleBase(m) * (m.split_water_pct / 100) / stages) / a.c);
       if (n >= 1) {
-        const reason = `[자동발동: ${triggerText(a)}] Jev ${a.jevScore} | 규칙엔진(${m.ai_model} 페르소나): `
-          + `평단 ${usd(m.avg_price_usd)} 대비 ${pctStr(gainPct)} & Put Wall ${usd(a.putWall)} 지지 확인 → 물타기`;
-        await executeBuy(m, a, n, 'BUY_WATER', reason, ctx, a.jevScore);
-        return;
+        const why = p.water.length ? `물타기 ${done + 1}단계(${lvl}%) & Put Wall ${usd(a.putWall)} 위 지지` : `Put Wall ${usd(a.putWall)} 터치 지지`;
+        return executeBuy(m, a, n, 'BUY_WATER', `${head}: ${why} → 추가 매집`, ctx, a.jevScore);
+      }
+    }
+  } else if (m.split_water_pct > 0 && cooling && gain < 0) {
+    console.log(`   · #${m.id} 빅뉴스 냉각기 — 물타기 보류`);
+  }
+
+  // 4) 불타기 (과열 아님은 필터 설정과 무관하게 필수)
+  if (m.split_pyramid_pct > 0 && !a.isOverheated) {
+    const stages = p.pyramid.length || (p.pyramidOnHvl ? 1 : 0);
+    const done = cnt('BUY_PYRAMID');
+    const lvl = p.pyramid[done];
+    const hit = p.pyramid.length
+      ? (lvl != null && gain >= lvl && a.c > a.hvl)
+      : (p.pyramidOnHvl && done === 0 && gain > 0 && a.hvlBreakout);
+    if (hit) {
+      const n = Math.floor(Math.min(m.cash_usd, moduleBase(m) * (m.split_pyramid_pct / 100) / stages) / a.c);
+      if (n >= 1) {
+        const why = p.pyramid.length ? `불타기 ${done + 1}단계(+${lvl}%) & HVL ${usd(a.hvl)} 위 유지` : `HVL ${usd(a.hvl)} 상향 돌파`;
+        return executeBuy(m, a, n, 'BUY_PYRAMID', `${head}: ${why} → 추가 매집`, ctx, a.jevScore);
       }
     }
   }
-
-  // 불타기 (과열 아님은 필터 설정과 무관하게 필수)
-  if (m.split_pyramid_pct > 0 && gainPct >= RULES.PYRAMID_GAIN_PCT && !a.isOverheated && a.c > a.hvl && !doneToday('BUY_PYRAMID')) {
-    const n = Math.floor(Math.min(m.cash_usd, moduleBase(m) * (m.split_pyramid_pct / 100)) / a.c);
-    if (n >= 1) {
-      const reason = `[자동발동: ${triggerText(a)}] Jev ${a.jevScore} | 규칙엔진(${m.ai_model} 페르소나): `
-        + `평단 대비 ${pctStr(gainPct)} & HVL ${usd(a.hvl)} 상향 돌파 유지 → 불타기`;
-      await executeBuy(m, a, n, 'BUY_PYRAMID', reason, ctx, a.jevScore);
-      return;
-    }
-  }
-  console.log(`   · #${m.id} ${m.holding_ticker} 보유 유지 (평단 대비 ${pctStr(gainPct)})`);
+  console.log(`   · #${m.id} ${m.holding_ticker} 보유 유지 (평단 대비 ${pctStr(gain)}, 고점 ${pctStr(peakGain)})`);
 }
 
 async function registerCooling(analyses, modules, ctx) {
@@ -726,6 +921,11 @@ async function main() {
 
   const state = await loadState();
   let modules = await loadModules();
+  if (!('base_usd' in modules[0]) || !('realized_pnl_usd' in modules[0]) || !('peak_price_usd' in modules[0])) {
+    console.error('❌ [SCHEMA] modules 테이블에 base_usd / realized_pnl_usd / peak_price_usd 컬럼이 없습니다.');
+    console.error('   → Supabase SQL Editor에서 migration_v2.sql 을 먼저 실행하세요.');
+    process.exit(1);
+  }
 
   // ---------------- PRE-STEP: 데일리 리셋 ----------------
   let justReset = false;
@@ -814,7 +1014,7 @@ async function main() {
   const bySymbol = new Map(pipeline.map((a) => [a.symbol, a]));
   for (const m of modules) {
     try {
-      if (m.shares > 0) await tryAdd(m, bySymbol.get(m.holding_ticker), ctx);
+      if (m.shares > 0) await manageHolding(m, bySymbol.get(m.holding_ticker), ctx);
       else await tryEntry(m, gated, ctx);
     } catch (e) {
       console.error(`❌ [MODULE #${m.id}] 처리 중 오류: ${e.message}`);
@@ -832,6 +1032,7 @@ async function finish(t0, kst, status) {
     { key: 'last_engine_status', value: summary },
     { key: 'start_cash_usd', value: String(START_CASH_USD) },        // 대시보드 총예산 표시용
     { key: 'daily_reset_hour_kst', value: String(DAILY_RESET_HOUR_KST) },
+    { key: 'module_profiles', value: JSON.stringify(Object.fromEntries(Object.keys(MODULE_PROFILES).map((id) => [id, profileSummary(Number(id))]))) },
   ], { onConflict: 'key' }), { fatal: false });
   console.log(`\n🏁 완료: ${summary}`);
 }
