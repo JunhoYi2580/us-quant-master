@@ -146,6 +146,11 @@
   .act.BUY_WATER { background: rgba(49, 130, 246, .12); color: var(--down); }
   .act.BUY_PYRAMID { background: rgba(255, 176, 32, .12); color: var(--amber); }
   .act.COOLING { background: rgba(148, 163, 184, .12); color: #cbd5e1; }
+  .act.SELL_PARTIAL, .act.SELL_TP, .act.SELL_TRAIL { background: rgba(32, 201, 151, .12); color: var(--green); }
+  .act.SELL_STOP { background: rgba(99, 102, 241, .16); color: #a5b4fc; }
+  .rules { background: var(--bg2); border-radius: 12px; padding: 10px 12px; display: grid; grid-template-columns: 64px 1fr; gap: 5px 10px; font-size: 12.5px; }
+  .rules .rk { color: var(--mute); font-weight: 700; }
+  .rules .rv { color: #d1d5db; }
   .empty { padding: 48px 20px; text-align: center; color: var(--sub); }
   .empty b { display: block; color: var(--text); font-size: 15px; margin-bottom: 4px; }
 
@@ -327,9 +332,9 @@
      service_role 키는 절대 넣지 마세요.
    ===================================================================== */
 const CONFIG = {
-  SUPABASE_URL: 'https://omybawknplaiytchaoed.supabase.co',
+  SUPABASE_URL = 'https://omybawknplaiytchaoed.supabase.co',
   SUPABASE_KEY: 'sb_publishable_nQ29mu7baq-90AKyUdtyrw_iv0MapXF',
-  FINNHUB_WS_KEY: 'bt7f1hr01qnliutkub0dbt7f1hr01qnliutkubg',
+  FINNHUB_WS_KEY: 'dbt7f1hr01qnliutkub0dbt7f1hr01qnliutkubg',
   DAILY_RESET_HOUR_KST: 7,          // engine.js 의 DAILY_RESET_HOUR_KST 와 동일하게
   DEFAULT_START_CASH_USD: 10000,    // DB에 start_cash_usd 가 없을 때 사용
   REST_POLL_SEC: 30,                // 보유 종목 REST 시세 폴링 주기 (엔진과 같은 Finnhub 키를 쓰므로 너무 짧게 X)
@@ -398,7 +403,9 @@ const FILTERS = [
   ['guidance_first', '가이던스 우선'],
   ['big_news_cooling_3h', '빅뉴스 냉각 3h'],
 ];
-const ACTION_LABEL = { BUY_1ST: '1차 신규진입', BUY_WATER: '물타기', BUY_PYRAMID: '불타기', COOLING: '냉각기' };
+const ACTION_LABEL = { BUY_1ST: '1차 신규진입', BUY_WATER: '물타기', BUY_PYRAMID: '불타기', SELL_PARTIAL: '분할익절', SELL_TP: '익절', SELL_TRAIL: '트레일링', SELL_STOP: '손절', COOLING: '냉각기' };
+const isTrade = (l) => /^(BUY|SELL)/.test(l.action_type || '');
+const usdSigned = (v) => `${num(v) < 0 ? '-' : '+'}${fmtUsd(Math.abs(num(v)))}`;
 
 const configured = !CONFIG.SUPABASE_URL.includes('YOUR_') && !CONFIG.SUPABASE_KEY.includes('YOUR_');
 const finnhubOk = !CONFIG.FINNHUB_WS_KEY.includes('YOUR_');
@@ -414,6 +421,7 @@ const normM = (m) => ({
   ...m,
   cash_usd: num(m.cash_usd), invested_usd: num(m.invested_usd), shares: Math.trunc(num(m.shares)),
   avg_price_usd: num(m.avg_price_usd), roi_pct: num(m.roi_pct),
+  base_usd: num(m.base_usd), realized_pnl_usd: num(m.realized_pnl_usd), peak_price_usd: num(m.peak_price_usd),
   split_1st_pct: num(m.split_1st_pct), split_water_pct: num(m.split_water_pct), split_pyramid_pct: num(m.split_pyramid_pct),
 });
 
@@ -453,15 +461,19 @@ async function loadAll() {
 /* =====================================================================
    계산
    ===================================================================== */
+function profiles() {
+  try { return JSON.parse(S.sys.module_profiles || '{}'); } catch { return {}; }
+}
 const startCash = () => num(S.sys.start_cash_usd, CONFIG.DEFAULT_START_CASH_USD) || CONFIG.DEFAULT_START_CASH_USD;
 const resetHour = () => num(S.sys.daily_reset_hour_kst, CONFIG.DAILY_RESET_HOUR_KST);
 
 function calc(m) {
-  // 원금 = 현금 + 평단×주수 (매도가 없으므로 = 당일 시작 자본)
-  const base = m.shares > 0 ? m.cash_usd + m.shares * m.avg_price_usd : (m.cash_usd || startCash());
+  // 원금 = 리셋 때 받은 당일 자본 (base_usd). 없으면 현금 + 원가로 추정
+  const base = m.base_usd > 0 ? m.base_usd : (m.shares > 0 ? m.cash_usd + m.shares * m.avg_price_usd : (m.cash_usd || startCash()));
   if (m.shares <= 0) {
-    // 0주 수익률 방어: 무조건 0.00%
-    return { base, px: 0, evalv: 0, total: m.cash_usd, roi: 0, src: '' };
+    // 0주 수익률 방어: 시세를 전혀 쓰지 않고 실현손익(현금 - 원금)만 반영 → 매매가 없으면 정확히 0.00%
+    const roi = base > 0 ? ((m.cash_usd - base) / base) * 100 : 0;
+    return { base, px: 0, evalv: 0, total: m.cash_usd, roi, src: '' };
   }
   const live = S.price[m.holding_ticker];
   let px = live ? live.p : (m.invested_usd > 0 ? m.invested_usd / m.shares : m.avg_price_usd);
@@ -530,6 +542,17 @@ function renderModules() {
     const sc = c.base || startCash();
     const usedPct = Math.min(100, (m.shares * m.avg_price_usd / sc) * 100);
     const buys = S.logs.filter((l) => l.module_id === m.id && l.action_type?.startsWith('BUY')).length;
+    const sells = S.logs.filter((l) => l.module_id === m.id && l.action_type?.startsWith('SELL')).length;
+    const pf = profiles()[m.id];
+    const rules = pf ? `
+      <div class="rules">
+        <span class="rk">진입</span><span class="rv">${esc(pf.entry)} · 임계 ${esc(pf.threshold)}점</span>
+        <span class="rk">추매</span><span class="rv">${esc(pf.add)}</span>
+        <span class="rk">익절</span><span class="rv">${esc(pf.takeProfit)}</span>
+        <span class="rk">손절</span><span class="rv">${esc(pf.stop)}</span>
+        <span class="rk">재진입</span><span class="rv">${esc(pf.reentry)}</span>
+        <span class="rk">비중</span><span class="rv">1차 ${m.split_1st_pct}% · 물 ${m.split_water_pct}% · 불 ${m.split_pyramid_pct}%</span>
+      </div>` : `<div class="rules"><span class="rk">비중</span><span class="rv">1차 ${m.split_1st_pct}% · 물 ${m.split_water_pct}% · 불 ${m.split_pyramid_pct}% (전략 규칙은 엔진 다음 실행 후 표시)</span></div>`;
     const filters = FILTERS.map(([k, label]) => `
       <label class="tg">${label}
         <span class="sw"><input type="checkbox" data-filter="${k}" data-mid="${m.id}" ${m[k] ? 'checked' : ''}><span></span></span>
@@ -545,12 +568,12 @@ function renderModules() {
       </div>
       <div class="roi-row">
         <div>
-          <div class="secttl">실시간 수익률</div>
+          <div class="secttl">실시간 수익률 (실현+평가)</div>
           <div class="roi-big ${cls(c.roi)}" data-live="roi-${m.id}">${fmtPct(c.roi)}</div>
         </div>
         <div class="hold">
           <div class="t">${esc(m.shares > 0 ? m.holding_ticker : CASH_LABEL)}</div>
-          <div class="s">${m.shares > 0 ? `${m.shares}주 · 평단 ${fmtUsd(m.avg_price_usd)}` : '보유 주식 없음'}</div>
+          <div class="s">${m.shares > 0 ? `${m.shares}주 · 평단 ${fmtUsd(m.avg_price_usd)}` : (sells ? '전량 청산 완료' : '보유 주식 없음')}</div>
         </div>
       </div>
       <div class="stats">
@@ -558,12 +581,16 @@ function renderModules() {
         <div class="stat"><div class="k">현금</div><div class="v">${fmtUsd(m.cash_usd)}</div></div>
         <div class="stat"><div class="k">주식 평가액</div><div class="v" data-live="eval-${m.id}">${fmtUsd(c.evalv)}</div></div>
         <div class="stat"><div class="k">총자산</div><div class="v" data-live="total-${m.id}">${fmtUsd(c.total)}</div></div>
-        <div class="stat"><div class="k">분할 1차/물/불</div><div class="v">${m.split_1st_pct}/${m.split_water_pct}/${m.split_pyramid_pct}%</div></div>
-        <div class="stat"><div class="k">오늘 체결</div><div class="v">${buys}건</div></div>
+        <div class="stat"><div class="k">실현손익</div><div class="v ${cls(m.realized_pnl_usd)}">${usdSigned(m.realized_pnl_usd)}</div></div>
+        <div class="stat"><div class="k">오늘 체결</div><div class="v">매수 ${buys} · 매도 ${sells}</div></div>
       </div>
       <div>
         <div class="bar"><i style="width:${usedPct}%;background:var(--up)"></i><i style="flex:1;background:#3a3d46"></i></div>
         <div class="barlbl"><span>투입 ${usedPct.toFixed(1)}%</span><span>현금 ${(100 - usedPct).toFixed(1)}%</span></div>
+      </div>
+      <div>
+        <div class="secttl" style="margin-bottom:6px">전략 규칙 (진입 · 추매 · 익절 · 손절)</div>
+        ${rules}
       </div>
       <div>
         <div class="secttl" style="margin-bottom:4px">4대 방어 필터 (즉시 DB 반영)</div>
@@ -778,16 +805,17 @@ function splitReason(reason) {
 
 function renderLogs() {
   const buys = S.logs.filter((l) => l.action_type?.startsWith('BUY')).length;
+  const sellsN = S.logs.filter((l) => l.action_type?.startsWith('SELL')).length;
   const cools = S.logs.filter((l) => l.action_type === 'COOLING').length;
-  $('#logCnt').textContent = `${buys}`;
-  const pills = [`<button class="pill ${S.logFilter === 0 ? 'on' : ''}" data-lf="0">전체 (체결 ${buys} · 냉각 ${cools})</button>`]
+  $('#logCnt').textContent = `${buys + sellsN}`;
+  const pills = [`<button class="pill ${S.logFilter === 0 ? 'on' : ''}" data-lf="0">전체 (매수 ${buys} · 매도 ${sellsN} · 냉각 ${cools})</button>`]
     .concat(S.modules.map((m) => `<button class="pill ${S.logFilter === m.id ? 'on' : ''}" data-lf="${m.id}">#${m.id}</button>`))
     .concat([`<button class="pill ${S.logFilter === -1 ? 'on' : ''}" data-lf="-1">체결만</button>`]);
   $('#logFilters').innerHTML = pills.join('');
 
   let list = S.logs;
   if (S.logFilter > 0) list = list.filter((l) => l.module_id === S.logFilter);
-  if (S.logFilter === -1) list = list.filter((l) => l.action_type?.startsWith('BUY'));
+  if (S.logFilter === -1) list = list.filter(isTrade);
   if (!list.length) {
     $('#logBody').innerHTML = `<tr><td colspan="9" class="empty"><b>오늘 세션 로그가 아직 없습니다</b>매일 ${String(resetHour()).padStart(2, '0')}:00 KST 리셋 직후 빈 상태에서 새 체결·냉각기 로그가 여기에 쌓입니다.</td></tr>`;
     return;
@@ -885,19 +913,22 @@ async function openChart(mid) {
       <td><b>${esc(l.ticker)}</b></td><td class="num">${l.action_type === 'COOLING' ? '-' : num(l.shares) + '주'}</td><td class="num">${fmtUsd(l.price)}</td><td class="wrap">${esc(ai || trig)}</td></tr>`;
   }).join('') : `<tr><td colspan="6" class="empty">오늘 이 모듈의 거래내역이 없습니다</td></tr>`;
 
-  const chartHtml = m.shares > 0
+  const lastTrade = [...mlogs].filter(isTrade).sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
+  const sym = m.shares > 0 ? m.holding_ticker : lastTrade?.ticker;
+  const chartHtml = sym
     ? `<div id="priceChart"></div><div class="chart-legend" id="cmLegend"></div>`
-    : `<div class="card empty" style="margin-bottom:16px"><b>현금관망 중</b>보유 주식이 0주이므로 수익률은 0.00%로 고정됩니다. 엔진이 진입 타점을 포착하면 차트가 표시됩니다.</div>`;
+    : `<div class="card empty" style="margin-bottom:16px"><b>현금관망 중</b>보유 주식이 0주이고 오늘 매매가 없어 수익률은 0.00%입니다. 엔진이 진입 타점을 포착하면 차트가 표시됩니다.</div>`;
   $('#cmBody').innerHTML = `${chartHtml}
     <div class="secttl" style="margin:6px 0 8px">오늘 거래내역</div>
     <div class="tbl-wrap"><table><thead><tr><th>시각 (KST)</th><th>구분</th><th>종목</th><th class="num">수량</th><th class="num">체결가</th><th>근거</th></tr></thead><tbody>${logRows}</tbody></table></div>`;
   $('#chartModal').classList.add('on');
-  if (m.shares <= 0 || !window.LightweightCharts) return;
+  if (!sym || !window.LightweightCharts) return;
 
-  const sym = m.holding_ticker;
-  const buyLogs = mlogs.filter((l) => l.ticker === sym && l.action_type?.startsWith('BUY'))
+  const tradeLogs = mlogs.filter((l) => l.ticker === sym && isTrade(l))
     .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+  const buyLogs = tradeLogs.filter((l) => l.action_type.startsWith('BUY'));
   const firstBuy = buyLogs[0];
+  const holding = m.shares > 0 && m.holding_ticker === sym;
 
   const el = $('#priceChart');
   const chart = LightweightCharts.createChart(el, {
@@ -915,21 +946,28 @@ async function openChart(mid) {
   const candles = await fetchCandles(sym);
   const pts = new Map();
   for (const c of candles) pts.set(c.time, c.value);
-  for (const l of buyLogs) pts.set(Math.floor(new Date(l.created_at).getTime() / 1000), num(l.price));
+  for (const l of tradeLogs) pts.set(Math.floor(new Date(l.created_at).getTime() / 1000), num(l.price));
   for (const t of S.ticks[sym] || []) pts.set(t.time, t.value);
-  const nowPx = calc(m).px;
+  const nowPx = holding ? calc(m).px : (S.price[sym]?.p ?? num(tradeLogs[tradeLogs.length - 1]?.price));
   const nowT = Math.floor(Date.now() / 1000);
   if (![...pts.keys()].some((t) => t >= nowT - 5)) pts.set(nowT, nowPx);
   const data = [...pts.entries()].sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
   series.setData(data);
 
-  // 빨간 매수 핀 (평단 가격선 + 매수 시점 마커)
-  series.createPriceLine({ price: m.avg_price_usd, color: '#f04452', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: `매수 $${m.avg_price_usd.toFixed(2)}` });
-  series.setMarkers(buyLogs.map((l) => ({
-    time: Math.floor(new Date(l.created_at).getTime() / 1000),
-    position: 'belowBar', color: '#f04452', shape: 'arrowUp',
-    text: `${ACTION_LABEL[l.action_type] || '매수'} $${num(l.price).toFixed(2)} · ${kstPin(new Date(l.created_at))}`,
-  })));
+  // 빨간 매수 핀 (보유 중이면 평단 가격선) + 매수/매도 시점 마커
+  if (holding) {
+    series.createPriceLine({ price: m.avg_price_usd, color: '#f04452', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: `매수 $${m.avg_price_usd.toFixed(2)}` });
+  }
+  series.setMarkers(tradeLogs.map((l) => {
+    const buy = l.action_type.startsWith('BUY');
+    return {
+      time: Math.floor(new Date(l.created_at).getTime() / 1000),
+      position: buy ? 'belowBar' : 'aboveBar',
+      color: buy ? '#f04452' : (l.action_type === 'SELL_STOP' ? '#a5b4fc' : '#20c997'),
+      shape: buy ? 'arrowUp' : 'arrowDown',
+      text: `${ACTION_LABEL[l.action_type] || l.action_type} $${num(l.price).toFixed(2)} · ${kstPin(new Date(l.created_at))}`,
+    };
+  }));
   // 초록 현재가 배지 + 점선 가이드라인
   const nowLine = series.createPriceLine({ price: nowPx, color: '#20c997', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `현재 $${nowPx.toFixed(2)}` });
   chart.timeScale().fitContent();
@@ -939,7 +977,9 @@ async function openChart(mid) {
   S.chart = { mid, sym, chart, series, nowLine, ro, lastTime: data[data.length - 1].time, src: candles.length ? '5분봉 + 실시간' : '실시간 틱 (페이지 열린 이후)' };
 
   $('#cmLegend').innerHTML = `
-    <span class="lg buy">● 매수 $${m.avg_price_usd.toFixed(2)}${firstBuy ? ` · ${kstPin(new Date(firstBuy.created_at))}` : ''}</span>
+    ${holding
+      ? `<span class="lg buy">● 매수 $${m.avg_price_usd.toFixed(2)}${firstBuy ? ` · ${kstPin(new Date(firstBuy.created_at))}` : ''}</span>`
+      : `<span class="lg src">${esc(sym)} 전량 청산 완료 · 실현 ${usdSigned(m.realized_pnl_usd)}</span>`}
     <span class="lg now" id="cmNow">● 현재 $${nowPx.toFixed(2)}</span>
     <span class="lg src">데이터: ${S.chart.src}</span>`;
 }
@@ -947,8 +987,6 @@ async function openChart(mid) {
 function updateChartLive() {
   const c = S.chart;
   if (!c) return;
-  const m = S.modules.find((x) => x.id === c.mid);
-  if (!m || m.shares <= 0) return;
   const lp = S.price[c.sym];
   if (!lp) return;
   const t = Math.floor(lp.t / 1000);
@@ -973,7 +1011,9 @@ function closeChart() {
    실시간 시세: Finnhub WebSocket + REST fallback
    ===================================================================== */
 function heldSymbols() {
-  return [...new Set(S.modules.filter((m) => m.shares > 0).map((m) => m.holding_ticker))];
+  const syms = S.modules.filter((m) => m.shares > 0).map((m) => m.holding_ticker);
+  if (S.chart?.sym) syms.push(S.chart.sym);   // 청산 종목 차트를 보고 있으면 그 종목 시세도 유지
+  return [...new Set(syms)];
 }
 
 function acceptPrice(sym, p, t, src) {
