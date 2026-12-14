@@ -20,7 +20,7 @@ import { createClient } from '@supabase/supabase-js';
 // 0. 설정 상수 (여기만 바꾸면 동작이 바뀝니다)
 // ---------------------------------------------------------------------
 const DAILY_RESET_HOUR_KST = 7;          // 매일 이 시각(KST) 이후 첫 실행 때 $6,000 리셋
-const START_CASH_USD = 1000;             // 모듈당 초기 자본
+const START_CASH_USD = 10000;            // 모듈당 초기 자본 (총 $60,000)
 const TRADE_ONLY_MARKET_HOURS = true;    // true: 미국 정규장(+리셋 직후 첫 실행)에만 매매, 그 외엔 평가만
 const FINNHUB_MIN_INTERVAL_MS = 1100;    // Finnhub 무료 플랜 분당 60회 보호 (약 54회/분)
 const NEWS_LOOKBACK_DAYS = 3;            // STEP 1 뉴스 수집 기간
@@ -462,7 +462,7 @@ async function dailyReset(modules, prevSessionDate, todayKst) {
     const rows = modules.map((m) => {
       let roi = m.shares > 0 ? m.roi_pct : 0;
       const q = finalQuotes.get(m.holding_ticker);
-      if (m.shares > 0 && q) roi = ((m.cash_usd + m.shares * q.c - START_CASH_USD) / START_CASH_USD) * 100;
+      if (m.shares > 0 && q) roi = accountRoi(m.cash_usd, m.shares, m.avg_price_usd, q.c);
       return {
         trade_date: prevSessionDate,
         module_id: m.id,
@@ -501,9 +501,16 @@ async function dailyReset(modules, prevSessionDate, todayKst) {
 // ---------------------------------------------------------------------
 // 8. 사전 작업 — 보유 계좌 실시간 평가 동기화
 // ---------------------------------------------------------------------
-function accountRoi(cash, shares, price) {
+// 계좌 수익률 = (현금 + 평가액 - 원금) / 원금, 원금 = 현금 + 평단×주수 (매도가 없으므로 = 당일 시작 자본)
+//  → START_CASH_USD 를 바꾼 당일에도 기존 보유분 수익률이 왜곡되지 않음
+// 모듈의 당일 시작 자본 (매도가 없으므로 현금 + 평단×주수 = 리셋 때 받은 자본)
+const moduleBase = (m) => m.cash_usd + m.shares * m.avg_price_usd;
+
+function accountRoi(cash, shares, avg, price) {
   if (shares <= 0) return 0; // 0주 수익률 방어
-  return ((cash + shares * price - START_CASH_USD) / START_CASH_USD) * 100;
+  const base = cash + shares * avg;
+  if (base <= 0) return 0;
+  return ((cash + shares * price - base) / base) * 100;
 }
 
 async function syncHoldings(modules, quotes) {
@@ -518,7 +525,7 @@ async function syncHoldings(modules, quotes) {
     const q = quotes.get(m.holding_ticker);
     if (!q) { console.warn(`⚠ [SYNC] #${m.id} ${m.holding_ticker} 시세 없음 — 이전 평가 유지`); continue; }
     const invested = round(m.shares * q.c, 2);
-    const roi = round(accountRoi(m.cash_usd, m.shares, q.c), 4);
+    const roi = round(accountRoi(m.cash_usd, m.shares, m.avg_price_usd, q.c), 4);
     if (invested !== round(m.invested_usd, 2) || roi !== round(m.roi_pct, 4)) {
       await updateModule(m.id, { invested_usd: invested, roi_pct: roi }, '실시간 평가');
       m.invested_usd = invested; m.roi_pct = roi;
@@ -564,7 +571,7 @@ async function executeBuy(m, a, n, actionType, reason, ctx, jev) {
     avg_price_usd: round(newAvg, 4),
     holding_ticker: a.symbol,
     invested_usd: round(newShares * a.c, 2),
-    roi_pct: round(accountRoi(newCash, newShares, a.c), 4),
+    roi_pct: round(accountRoi(newCash, newShares, newAvg, a.c), 4),
   };
   await updateModule(m.id, patch, actionType);
   Object.assign(m, patch);
@@ -592,6 +599,10 @@ async function tryEntry(m, analyses, ctx) {
     scored.push({ a, ms });
   }
   scored.sort((x, y) => y.ms - x.ms);
+  // 분할 1차 예산 안에서 2주 이상 살 수 있는 종목이 있으면 그 종목들만 후보로 (2주 강제매수로 예산 초과 방지)
+  const splitBudget = Math.min(m.cash_usd, moduleBase(m) * (m.split_1st_pct / 100));
+  const fits = scored.filter(({ a }) => a.c * 2 <= splitBudget);
+  if (fits.length) scored.splice(0, scored.length, ...fits);
   if (!scored.length) {
     console.log(`   · #${m.id} 신규 진입 후보 없음 (임계 ${prof.threshold}점)`);
     return;
@@ -637,7 +648,7 @@ async function tryEntry(m, analyses, ctx) {
   }
 
   const a = pick.a;
-  const budget = Math.min(m.cash_usd, START_CASH_USD * (m.split_1st_pct / 100));
+  const budget = Math.min(m.cash_usd, moduleBase(m) * (m.split_1st_pct / 100));
   let n = Math.floor(budget / a.c);
   if (n < 2) n = a.c * 2 <= m.cash_usd ? 2 : 0;     // 최소 2주 원칙
   if (n < 2) { console.log(`   · #${m.id} ${a.symbol} 2주 매수 불가 — 스킵`); return; }
@@ -656,7 +667,7 @@ async function tryAdd(m, a, ctx) {
     if (m.big_news_cooling_3h && (a.isBigNewsCrash || coolingActive(ctx.logs, m.id, a.symbol))) {
       console.log(`   · #${m.id} 물타기 조건 충족했으나 빅뉴스 냉각기 — 보류`);
     } else {
-      const n = Math.floor(Math.min(m.cash_usd, START_CASH_USD * (m.split_water_pct / 100)) / a.c);
+      const n = Math.floor(Math.min(m.cash_usd, moduleBase(m) * (m.split_water_pct / 100)) / a.c);
       if (n >= 1) {
         const reason = `[자동발동: ${triggerText(a)}] Jev ${a.jevScore} | 규칙엔진(${m.ai_model} 페르소나): `
           + `평단 ${usd(m.avg_price_usd)} 대비 ${pctStr(gainPct)} & Put Wall ${usd(a.putWall)} 지지 확인 → 물타기`;
@@ -668,7 +679,7 @@ async function tryAdd(m, a, ctx) {
 
   // 불타기 (과열 아님은 필터 설정과 무관하게 필수)
   if (m.split_pyramid_pct > 0 && gainPct >= RULES.PYRAMID_GAIN_PCT && !a.isOverheated && a.c > a.hvl && !doneToday('BUY_PYRAMID')) {
-    const n = Math.floor(Math.min(m.cash_usd, START_CASH_USD * (m.split_pyramid_pct / 100)) / a.c);
+    const n = Math.floor(Math.min(m.cash_usd, moduleBase(m) * (m.split_pyramid_pct / 100)) / a.c);
     if (n >= 1) {
       const reason = `[자동발동: ${triggerText(a)}] Jev ${a.jevScore} | 규칙엔진(${m.ai_model} 페르소나): `
         + `평단 대비 ${pctStr(gainPct)} & HVL ${usd(a.hvl)} 상향 돌파 유지 → 불타기`;
@@ -816,8 +827,12 @@ async function main() {
 async function finish(t0, kst, status) {
   const secs = ((Date.now() - t0) / 1000).toFixed(1);
   const summary = `${kst.date} ${kst.hm} KST | ${status} | finnhub ${finnhubCalls}회 | ${secs}s`;
-  await setState('last_engine_run', new Date().toISOString(), { fatal: false });
-  await setState('last_engine_status', summary, { fatal: false });
+  checkDb('system_state 엔진 상태 저장', await supabase.from('system_state').upsert([
+    { key: 'last_engine_run', value: new Date().toISOString() },
+    { key: 'last_engine_status', value: summary },
+    { key: 'start_cash_usd', value: String(START_CASH_USD) },        // 대시보드 총예산 표시용
+    { key: 'daily_reset_hour_kst', value: String(DAILY_RESET_HOUR_KST) },
+  ], { onConflict: 'key' }), { fatal: false });
   console.log(`\n🏁 완료: ${summary}`);
 }
 
