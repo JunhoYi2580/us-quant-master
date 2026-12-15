@@ -212,14 +212,15 @@
       <h1>US QUANT JEV &amp; 6-MODULE</h1>
       <div class="badges">
         <span id="dbBadge" class="badge off"><span class="dot"></span><span id="dbBadgeTxt">DB 연결 중…</span></span>
-        <span id="resetBadge" class="badge reset">매일 07:00 KST 자동 초기화</span>
+        <span id="resetBadge" class="badge reset">누적 운용</span>
         <span id="wsBadge" class="badge"><span class="dot"></span><span id="wsBadgeTxt">시세 연결 중…</span></span>
         <span id="engineBadge" class="badge" title="">엔진 대기</span>
       </div>
     </div>
     <div class="top-right">
-      <div class="kpi"><span class="k">데일리 검증 총예산</span><span class="v" id="kBudget">–</span></div>
-      <div class="kpi"><span class="k">전체 평균 실시간 수익률</span><span class="v" id="kAvg">0.00%</span></div>
+      <div class="kpi"><span class="k" id="kBudgetLbl">총 운용자산</span><span class="v" id="kBudget">–</span></div>
+      <div class="kpi"><span class="k">전체 누적 수익률</span><span class="v" id="kAvg">0.00%</span></div>
+      <div class="kpi"><span class="k">오늘</span><span class="v" id="kToday">0.00%</span></div>
       <button class="btn" id="refreshBtn">즉시 갱신</button>
     </div>
   </div>
@@ -234,7 +235,7 @@
     <button class="tab on" data-tab="modules">6개 AI 모듈 실시간 현황 &amp; ON/OFF</button>
     <button class="tab" data-tab="watch">감시 종목 관리 (선택·추가·삭제)<span class="cnt" id="watchCnt"></span></button>
     <button class="tab" data-tab="perf">일별·월간 성능 성적표</button>
-    <button class="tab" data-tab="logs">오늘의 실시간 자동매매 &amp; 냉각기 로그<span class="cnt" id="logCnt"></span></button>
+    <button class="tab" data-tab="logs">자동매매 &amp; 냉각기 로그<span class="cnt" id="logCnt"></span></button>
   </div>
 
   <!-- 탭 1: 모듈 -->
@@ -265,7 +266,7 @@
   <section class="panel" id="panel-perf">
     <div class="toolbar">
       <select class="inp" id="perfMonth"></select>
-      <span class="note">매일 아침 리셋 직전에 기록된 모듈별 최종 수익률 (주말 세션 제외)</span>
+      <span class="note">매일 아침 일일 결산 때 기록된 모듈별 일간 수익률 · 마감 총자산 (주말 세션 제외)</span>
     </div>
     <div class="perf-grid" id="perfCards"></div>
     <div class="chart-box"><canvas id="perfChart"></canvas></div>
@@ -289,7 +290,7 @@
   </section>
 
   <div class="foot">
-    ※ 본 화면은 실제 주문이 나가지 않는 모의(페이퍼) 데일리 포워드 테스트입니다. 매매는 GitHub Actions 엔진이 5분 주기로 무인 집행하며, 이 화면에는 수동 매매 기능이 없습니다.<br />
+    ※ 본 화면은 실제 주문이 나가지 않는 모의(페이퍼) 누적 운용 포워드 테스트입니다. 다음 매수 금액은 현금 + 보유 원가(시작 자본 + 확정 손익) 기준으로 계산됩니다. 매매는 GitHub Actions 엔진이 5분 주기로 무인 집행하며, 이 화면에는 수동 매매 기능이 없습니다.<br />
     ※ 실시간 수익률은 Finnhub WebSocket 체결가(장외 시간엔 REST 최신가) 기준 화면 계산값이며, DB 수익률은 엔진 실행 때마다 갱신됩니다.
   </div>
 </div>
@@ -391,7 +392,7 @@ const S = {
   price: {},        // sym -> { p, t, src }
   ref: {},          // sym -> REST 기준가 (스파이크 판정용)
   ticks: {},        // sym -> [{ time, value }] (페이지 열린 뒤 수집한 1초 버킷)
-  tab: 'modules', focus: 0, logFilter: 0, perfMonth: '',
+  tab: 'modules', focus: 0, logFilter: 0, logRange: 'today', perfMonth: '',
   dbLive: false, wsLive: false, ws: null, wsSubs: new Set(),
   chart: null, // { mid, sym, chart, series, nowLine, lastTime }
   perfChart: null, editing: 0,
@@ -421,7 +422,7 @@ const normM = (m) => ({
   ...m,
   cash_usd: num(m.cash_usd), invested_usd: num(m.invested_usd), shares: Math.trunc(num(m.shares)),
   avg_price_usd: num(m.avg_price_usd), roi_pct: num(m.roi_pct),
-  base_usd: num(m.base_usd), realized_pnl_usd: num(m.realized_pnl_usd), peak_price_usd: num(m.peak_price_usd),
+  base_usd: num(m.base_usd), day_start_equity_usd: num(m.day_start_equity_usd), realized_pnl_usd: num(m.realized_pnl_usd), peak_price_usd: num(m.peak_price_usd),
   split_1st_pct: num(m.split_1st_pct), split_water_pct: num(m.split_water_pct), split_pyramid_pct: num(m.split_pyramid_pct),
 });
 
@@ -431,7 +432,7 @@ async function loadModules() {
   S.modules = (data || []).map(normM);
 }
 async function loadLogs() {
-  const { data, error } = await sb.from('trade_logs').select('*').order('created_at', { ascending: false }).limit(1000);
+  const { data, error } = await sb.from('trade_logs').select('*').order('created_at', { ascending: false }).limit(2000);
   if (error) return dbErr('trade_logs 조회', error);
   S.logs = data || [];
 }
@@ -461,6 +462,12 @@ async function loadAll() {
 /* =====================================================================
    계산
    ===================================================================== */
+const isCumulative = () => (S.sys.run_mode || 'cumulative') === 'cumulative';
+// 오늘 세션(마지막 일일 결산 이후) 로그
+function todayLogs() {
+  const t = S.sys.last_reset_at ? new Date(S.sys.last_reset_at).getTime() : 0;
+  return S.logs.filter((l) => new Date(l.created_at).getTime() >= t);
+}
 function profiles() {
   try { return JSON.parse(S.sys.module_profiles || '{}'); } catch { return {}; }
 }
@@ -473,7 +480,7 @@ function calc(m) {
   if (m.shares <= 0) {
     // 0주 수익률 방어: 시세를 전혀 쓰지 않고 실현손익(현금 - 원금)만 반영 → 매매가 없으면 정확히 0.00%
     const roi = base > 0 ? ((m.cash_usd - base) / base) * 100 : 0;
-    return { base, px: 0, evalv: 0, total: m.cash_usd, roi, src: '' };
+    return withDay(m, { base, px: 0, evalv: 0, total: m.cash_usd, roi, src: '' });
   }
   const live = S.price[m.holding_ticker];
   let px = live ? live.p : (m.invested_usd > 0 ? m.invested_usd / m.shares : m.avg_price_usd);
@@ -481,7 +488,14 @@ function calc(m) {
   const evalv = m.shares * px;
   const total = m.cash_usd + evalv;
   const roi = base > 0 ? ((total - base) / base) * 100 : 0;
-  return { base, px, evalv, total, roi, src };
+  return withDay(m, { base, px, evalv, total, roi, src });
+}
+// 오늘 수익률 = 어제 마감 총자산 대비 / 다음 매수 기준 자본 = 현금 + 보유 원가 (확정 손익만 반영)
+function withDay(m, c) {
+  const ds = m.day_start_equity_usd > 0 ? m.day_start_equity_usd : c.base;
+  c.dayRoi = ds > 0 ? ((c.total - ds) / ds) * 100 : 0;
+  c.sizing = m.cash_usd + m.shares * m.avg_price_usd;
+  return c;
 }
 
 /* =====================================================================
@@ -489,10 +503,19 @@ function calc(m) {
    ===================================================================== */
 function renderHeader() {
   const sc = startCash();
-  $('#kBudget').textContent = `${fmtUsd(sc * 6, 0)} (${fmtUsd(sc, 0)}×6)`;
   const hh = String(resetHour()).padStart(2, '0');
   const session = S.sys.last_reset_date || '-';
-  $('#resetBadge').textContent = `매일 ${hh}:00 KST ${fmtUsd(sc * 6, 0)} 자동 초기화 · 오늘 세션 ${session}`;
+  if (isCumulative()) {
+    const start = S.sys.cumulative_start_date;
+    const days = start ? Math.floor((new Date(kstDate()) - new Date(start)) / 86400000) + 1 : 0;
+    $('#resetBadge').textContent = start
+      ? `누적 운용 · ${start} 시작 (${days}일째) · 매일 ${hh}:00 KST 일일 결산`
+      : '누적 운용 시작 대기 (다음 엔진 실행 때 시작)';
+    $('#kBudgetLbl').textContent = `총 운용자산 (시작 ${fmtUsd(sc * 6, 0)})`;
+  } else {
+    $('#resetBadge').textContent = `매일 ${hh}:00 KST ${fmtUsd(sc * 6, 0)} 자동 초기화 · 오늘 세션 ${session}`;
+    $('#kBudgetLbl').textContent = `데일리 검증 총예산 ${fmtUsd(sc * 6, 0)}`;
+  }
 
   const run = S.sys.last_engine_run;
   const eb = $('#engineBadge');
@@ -509,11 +532,19 @@ function renderHeader() {
 
 function renderLiveHeader() {
   if (!S.modules.length) return;
-  const rois = S.modules.map((m) => calc(m).roi);
-  const avg = rois.reduce((a, b) => a + b, 0) / rois.length;
+  const cs = S.modules.map((m) => calc(m));
+  const total = cs.reduce((a, c) => a + c.total, 0);
+  const base = cs.reduce((a, c) => a + c.base, 0);
+  const dayStart = S.modules.reduce((a, m, i) => a + (m.day_start_equity_usd > 0 ? m.day_start_equity_usd : cs[i].base), 0);
+  const cum = base > 0 ? ((total - base) / base) * 100 : 0;
+  const day = dayStart > 0 ? ((total - dayStart) / dayStart) * 100 : 0;
+  $('#kBudget').textContent = fmtUsd(total, 0);
   const el = $('#kAvg');
-  el.textContent = fmtPct(avg);
-  el.className = 'v ' + cls(avg);
+  el.textContent = fmtPct(cum);
+  el.className = 'v ' + cls(cum);
+  const td = $('#kToday');
+  td.textContent = fmtPct(day);
+  td.className = 'v ' + cls(day);
 }
 
 function renderQuick() {
@@ -540,9 +571,10 @@ function renderModules() {
   $('#moduleGrid').innerHTML = list.map((m) => {
     const c = calc(m);
     const sc = c.base || startCash();
-    const usedPct = Math.min(100, (m.shares * m.avg_price_usd / sc) * 100);
-    const buys = S.logs.filter((l) => l.module_id === m.id && l.action_type?.startsWith('BUY')).length;
-    const sells = S.logs.filter((l) => l.module_id === m.id && l.action_type?.startsWith('SELL')).length;
+    const usedPct = Math.min(100, (m.shares * m.avg_price_usd / (c.sizing || sc)) * 100);
+    const tl = todayLogs();
+    const buys = tl.filter((l) => l.module_id === m.id && l.action_type?.startsWith('BUY')).length;
+    const sells = tl.filter((l) => l.module_id === m.id && l.action_type?.startsWith('SELL')).length;
     const pf = profiles()[m.id];
     const rules = pf ? `
       <div class="rules">
@@ -568,8 +600,9 @@ function renderModules() {
       </div>
       <div class="roi-row">
         <div>
-          <div class="secttl">실시간 수익률 (실현+평가)</div>
+          <div class="secttl">${isCumulative() ? '누적 수익률 (실현+평가)' : '실시간 수익률 (실현+평가)'}</div>
           <div class="roi-big ${cls(c.roi)}" data-live="roi-${m.id}">${fmtPct(c.roi)}</div>
+          <div class="msub">오늘 <span class="${cls(c.dayRoi)}" data-live="day-${m.id}" style="font-weight:700">${fmtPct(c.dayRoi)}</span> · 매수 ${buys} · 매도 ${sells}</div>
         </div>
         <div class="hold">
           <div class="t">${esc(m.shares > 0 ? m.holding_ticker : CASH_LABEL)}</div>
@@ -581,8 +614,8 @@ function renderModules() {
         <div class="stat"><div class="k">현금</div><div class="v">${fmtUsd(m.cash_usd)}</div></div>
         <div class="stat"><div class="k">주식 평가액</div><div class="v" data-live="eval-${m.id}">${fmtUsd(c.evalv)}</div></div>
         <div class="stat"><div class="k">총자산</div><div class="v" data-live="total-${m.id}">${fmtUsd(c.total)}</div></div>
-        <div class="stat"><div class="k">실현손익</div><div class="v ${cls(m.realized_pnl_usd)}">${usdSigned(m.realized_pnl_usd)}</div></div>
-        <div class="stat"><div class="k">오늘 체결</div><div class="v">매수 ${buys} · 매도 ${sells}</div></div>
+        <div class="stat"><div class="k">누적 실현손익</div><div class="v ${cls(m.realized_pnl_usd)}">${usdSigned(m.realized_pnl_usd)}</div></div>
+        <div class="stat" title="현금 + 보유 원가. 익절하면 커지고 손절하면 작아지며, 분할 비중은 이 금액 기준으로 계산됩니다."><div class="k">다음 매수 기준 자본</div><div class="v">${fmtUsd(c.sizing)}</div></div>
       </div>
       <div>
         <div class="bar"><i style="width:${usedPct}%;background:var(--up)"></i><i style="flex:1;background:#3a3d46"></i></div>
@@ -618,6 +651,7 @@ function renderLive() {
       });
     };
     set(`roi-${m.id}`, fmtPct(c.roi), c.roi);
+    set(`day-${m.id}`, fmtPct(c.dayRoi), c.dayRoi);
     set(`chip-roi-${m.id}`, fmtPct(c.roi), c.roi);
     if (m.shares > 0) set(`px-${m.id}`, fmtUsd(c.px));
     set(`eval-${m.id}`, fmtUsd(c.evalv));
@@ -715,7 +749,7 @@ function renderPerf() {
     sel.innerHTML = '<option>기록 없음</option>';
     $('#perfCards').innerHTML = '';
     $('#perfHead').innerHTML = '';
-    $('#perfBody').innerHTML = `<tr><td class="empty"><b>아직 성적 기록이 없습니다</b>매일 아침 리셋 직전에 전일 성적이 1줄씩 기록됩니다. 첫 기록은 다음 리셋 이후에 나타납니다.</td></tr>`;
+    $('#perfBody').innerHTML = `<tr><td class="empty"><b>아직 성적 기록이 없습니다</b>매일 아침 ${String(resetHour()).padStart(2, '0')}:00 KST 일일 결산 때 전일 성적(일간·누적 수익률, 총자산)이 1줄씩 기록됩니다.</td></tr>`;
     if (S.perfChart) { S.perfChart.destroy(); S.perfChart = null; }
     return;
   }
@@ -736,10 +770,15 @@ function renderPerf() {
     const avg = days ? v.reduce((a, b) => a + b, 0) / days : 0;
     const wins = v.filter((x) => x > 0).length;
     const traded = list.filter((r) => r.holding_ticker && r.holding_ticker !== CASH_LABEL).length;
+    const all = S.summaries.filter((r) => r.module_id === m.id);
+    const last = all[all.length - 1];
+    const overall = last && last.cum_roi_pct != null ? num(last.cum_roi_pct) : null;
     return `<div class="pcard">
       <div class="n">${esc(m.code_name)}</div>
       <div class="big ${cls(cum)}">${fmtPct(cum)}</div>
-      <div class="r"><span>월 누적(복리)</span><span>${days}일</span></div>
+      <div class="r"><span>이번 달 수익률(복리)</span><span>${days}일</span></div>
+      ${overall != null ? `<div class="r"><span>시작 이후 누적</span><span class="${cls(overall)}" style="font-weight:700">${fmtPct(overall)}</span></div>
+      <div class="r"><span>마감 총자산</span><span>${fmtUsd(last.equity_usd)}</span></div>` : ''}
       <div class="r"><span>일평균</span><span class="${cls(avg)}">${fmtPct(avg)}</span></div>
       <div class="r"><span>승률</span><span>${days ? ((wins / days) * 100).toFixed(0) : 0}% (${wins}/${days})</span></div>
       <div class="r"><span>최고 / 최저</span><span>${days ? `${fmtPct(Math.max(...v))} / ${fmtPct(Math.min(...v))}` : '-'}</span></div>
@@ -755,7 +794,8 @@ function renderPerf() {
       const r = rows.find((x) => String(x.trade_date) === d && x.module_id === m.id);
       if (!r) return '<td class="num" style="color:var(--mute)">-</td>';
       const v = num(r.final_roi_pct);
-      return `<td class="num"><span class="${cls(v)}" style="font-weight:700">${fmtPct(v)}</span><br><span style="font-size:11px;color:var(--mute)">${esc(r.holding_ticker || '')}</span></td>`;
+      const eq = r.equity_usd != null ? ` · ${fmtUsd(r.equity_usd, 0)}` : '';
+      return `<td class="num"><span class="${cls(v)}" style="font-weight:700">${fmtPct(v)}</span><br><span style="font-size:11px;color:var(--mute)">${esc(r.holding_ticker || '')}${eq}</span></td>`;
     });
     const vals = rows.filter((x) => String(x.trade_date) === d).map((x) => num(x.final_roi_pct));
     const avg = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;
@@ -766,11 +806,12 @@ function renderPerf() {
   if (!window.Chart) return;
   const palette = ['#3182f6', '#f04452', '#20c997', '#ffb020', '#a78bfa', '#f472b6'];
   const datasets = mods.map((m, i) => {
-    let acc = 1;
+    let acc = 1, lastCum = null;
     const data = dates.map((d) => {
       const r = rows.find((x) => String(x.trade_date) === d && x.module_id === m.id);
+      if (r && r.cum_roi_pct != null) { lastCum = num(r.cum_roi_pct); return +lastCum.toFixed(3); }  // 시작 이후 누적
       if (r) acc *= 1 + num(r.final_roi_pct) / 100;
-      return +((acc - 1) * 100).toFixed(3);
+      return lastCum != null ? +lastCum.toFixed(3) : +((acc - 1) * 100).toFixed(3);
     });
     return { label: m.code_name, data, borderColor: palette[i % 6], backgroundColor: palette[i % 6], tension: .25, pointRadius: 3, borderWidth: 2 };
   });
@@ -784,7 +825,7 @@ function renderPerf() {
       plugins: {
         legend: { labels: { color: '#c4c9d1', boxWidth: 10, font: { family: 'Pretendard Variable' } } },
         tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${fmtPct(c.parsed.y)}` } },
-        title: { display: true, text: '모듈별 월 누적 수익률 추이 (복리)', color: '#9ea4ae' },
+        title: { display: true, text: '모듈별 누적 수익률 추이 (시작 이후)', color: '#9ea4ae' },
       },
       scales: {
         x: { ticks: { color: '#6b7280' }, grid: { color: '#22242b' } },
@@ -804,20 +845,25 @@ function splitReason(reason) {
 }
 
 function renderLogs() {
-  const buys = S.logs.filter((l) => l.action_type?.startsWith('BUY')).length;
-  const sellsN = S.logs.filter((l) => l.action_type?.startsWith('SELL')).length;
-  const cools = S.logs.filter((l) => l.action_type === 'COOLING').length;
-  $('#logCnt').textContent = `${buys + sellsN}`;
-  const pills = [`<button class="pill ${S.logFilter === 0 ? 'on' : ''}" data-lf="0">전체 (매수 ${buys} · 매도 ${sellsN} · 냉각 ${cools})</button>`]
+  const base = S.logRange === 'today' ? todayLogs() : S.logs;
+  const buys = base.filter((l) => l.action_type?.startsWith('BUY')).length;
+  const sellsN = base.filter((l) => l.action_type?.startsWith('SELL')).length;
+  const cools = base.filter((l) => l.action_type === 'COOLING').length;
+  $('#logCnt').textContent = `${todayLogs().filter(isTrade).length}`;
+  const pills = [
+    `<button class="pill ${S.logRange === 'today' ? 'on' : ''}" data-lr="today">오늘 세션</button>`,
+    `<button class="pill ${S.logRange === 'all' ? 'on' : ''}" data-lr="all">전체 기간</button>`,
+    `<span style="width:1px;height:22px;background:var(--line);margin:0 4px"></span>`,
+    `<button class="pill ${S.logFilter === 0 ? 'on' : ''}" data-lf="0">전 모듈 (매수 ${buys} · 매도 ${sellsN} · 냉각 ${cools})</button>`]
     .concat(S.modules.map((m) => `<button class="pill ${S.logFilter === m.id ? 'on' : ''}" data-lf="${m.id}">#${m.id}</button>`))
     .concat([`<button class="pill ${S.logFilter === -1 ? 'on' : ''}" data-lf="-1">체결만</button>`]);
   $('#logFilters').innerHTML = pills.join('');
 
-  let list = S.logs;
+  let list = base;
   if (S.logFilter > 0) list = list.filter((l) => l.module_id === S.logFilter);
   if (S.logFilter === -1) list = list.filter(isTrade);
   if (!list.length) {
-    $('#logBody').innerHTML = `<tr><td colspan="9" class="empty"><b>오늘 세션 로그가 아직 없습니다</b>매일 ${String(resetHour()).padStart(2, '0')}:00 KST 리셋 직후 빈 상태에서 새 체결·냉각기 로그가 여기에 쌓입니다.</td></tr>`;
+    $('#logBody').innerHTML = `<tr><td colspan="9" class="empty"><b>${S.logRange === 'today' ? '오늘 세션 로그가 아직 없습니다' : '로그가 없습니다'}</b>${S.logRange === 'today' ? '지난 기록은 [전체 기간]에서 볼 수 있습니다.' : '엔진이 매매하면 여기에 쌓입니다.'}</td></tr>`;
     return;
   }
   $('#logBody').innerHTML = list.map((l) => {
@@ -825,7 +871,7 @@ function renderLogs() {
     const m = S.modules.find((x) => x.id === l.module_id);
     const jev = l.jev_score ?? (String(l.reason || '').match(/Jev\s*([\d.]+)/) || [])[1] ?? '-';
     return `<tr>
-      <td>${kstTime(new Date(l.created_at))}</td>
+      <td>${S.logRange === 'all' ? `${kstPin(new Date(l.created_at))}` : kstTime(new Date(l.created_at))}</td>
       <td><b>#${l.module_id}</b> <span style="color:var(--mute);font-size:12px">${esc(m ? m.code_name.replace(/^#\d\s*/, '') : '')}</span></td>
       <td><span class="act ${esc(l.action_type)}">${esc(ACTION_LABEL[l.action_type] || l.action_type)}</span></td>
       <td><b>${esc(l.ticker)}</b></td>
@@ -906,10 +952,10 @@ async function openChart(mid) {
   if (!m) return;
   closeChart();
   $('#cmTitle').textContent = `${m.code_name} · ${m.shares > 0 ? m.holding_ticker : CASH_LABEL}`;
-  const mlogs = S.logs.filter((l) => l.module_id === mid);
+  const mlogs = S.logs.filter((l) => l.module_id === mid);   // S.logs 는 최근순
   const logRows = mlogs.length ? mlogs.map((l) => {
     const { ai, trig } = splitReason(l.reason);
-    return `<tr><td>${kstTime(new Date(l.created_at))}</td><td><span class="act ${esc(l.action_type)}">${esc(ACTION_LABEL[l.action_type] || l.action_type)}</span></td>
+    return `<tr><td>${kstPin(new Date(l.created_at))}</td><td><span class="act ${esc(l.action_type)}">${esc(ACTION_LABEL[l.action_type] || l.action_type)}</span></td>
       <td><b>${esc(l.ticker)}</b></td><td class="num">${l.action_type === 'COOLING' ? '-' : num(l.shares) + '주'}</td><td class="num">${fmtUsd(l.price)}</td><td class="wrap">${esc(ai || trig)}</td></tr>`;
   }).join('') : `<tr><td colspan="6" class="empty">오늘 이 모듈의 거래내역이 없습니다</td></tr>`;
 
@@ -919,7 +965,7 @@ async function openChart(mid) {
     ? `<div id="priceChart"></div><div class="chart-legend" id="cmLegend"></div>`
     : `<div class="card empty" style="margin-bottom:16px"><b>현금관망 중</b>보유 주식이 0주이고 오늘 매매가 없어 수익률은 0.00%입니다. 엔진이 진입 타점을 포착하면 차트가 표시됩니다.</div>`;
   $('#cmBody').innerHTML = `${chartHtml}
-    <div class="secttl" style="margin:6px 0 8px">오늘 거래내역</div>
+    <div class="secttl" style="margin:6px 0 8px">거래내역 (최근순)</div>
     <div class="tbl-wrap"><table><thead><tr><th>시각 (KST)</th><th>구분</th><th>종목</th><th class="num">수량</th><th class="num">체결가</th><th>근거</th></tr></thead><tbody>${logRows}</tbody></table></div>`;
   $('#chartModal').classList.add('on');
   if (!sym || !window.LightweightCharts) return;
@@ -1147,6 +1193,7 @@ document.addEventListener('click', (e) => {
   if (t.dataset.close) { $('#' + t.dataset.close).classList.remove('on'); if (t.dataset.close === 'chartModal') closeChart(); }
   if (t.dataset.wdel) deleteWatch(t.dataset.wdel);
   if (t.dataset.lf !== undefined) { S.logFilter = num(t.dataset.lf); renderLogs(); }
+  if (t.dataset.lr) { S.logRange = t.dataset.lr; renderLogs(); }
 });
 
 document.addEventListener('change', (e) => {

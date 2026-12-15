@@ -19,8 +19,13 @@ import { createClient } from '@supabase/supabase-js';
 // ---------------------------------------------------------------------
 // 0. 설정 상수 (여기만 바꾸면 동작이 바뀝니다)
 // ---------------------------------------------------------------------
-const DAILY_RESET_HOUR_KST = 7;          // 매일 이 시각(KST) 이후 첫 실행 때 $6,000 리셋
-const START_CASH_USD = 10000;            // 모듈당 초기 자본 (총 $60,000)
+// 운용 모드
+//  'cumulative' : 누적 운용 (기본) — 최초 1회만 START_CASH_USD 로 시작, 이후 리셋 없이 보유·손익을 계속 이어감
+//                 매수 금액 = (현금 + 보유 원가) × 분할비율 → 익절하면 커지고 손절하면 작아짐 (복리)
+//  'daily'      : 데일리 리셋 — 매일 아침 전 모듈을 START_CASH_USD 로 초기화하고 로그 삭제 (전략 비교 시험용)
+const RUN_MODE = 'cumulative';
+const DAILY_RESET_HOUR_KST = 7;          // 매일 이 시각(KST) 이후 첫 실행 때 일일 결산(누적) 또는 초기화(데일리)
+const START_CASH_USD = 10000;            // 모듈당 시작 자본 (총 $60,000). 누적 모드에선 최초 시작 때만 사용
 const TRADE_ONLY_MARKET_HOURS = true;    // true: 미국 정규장(+리셋 직후 첫 실행)에만 매매, 그 외엔 평가만
 const FINNHUB_MIN_INTERVAL_MS = 1100;    // Finnhub 무료 플랜 분당 60회 보호 (약 54회/분)
 const NEWS_LOOKBACK_DAYS = 3;            // STEP 1 뉴스 수집 기간
@@ -30,7 +35,7 @@ const LLM_HOLD_COOLDOWN_MIN = 30;        // LLM이 '관망'이라 답한 모듈�
 const LLM_CALL_GAP_MS = 1500;            // Gemini 연속 호출 간격
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 const PRICE_SPIKE_LIMIT_PCT = 25;        // 전일 대비 ±25% 초과 시세는 비정상 스파이크로 간주 → 평가/매매 제외
-const SKIP_WEEKEND_SESSIONS = true;      // KST 토·일 세션은 뒤따르는 미국 정규장이 없음 → 매매·성적 기록 생략 (리셋은 매일 수행)
+const SKIP_WEEKEND_SESSIONS = true;      // KST 토·일 세션은 뒤따르는 미국 정규장이 없음 → 매매·성적 기록 생략
 
 const TRIG = {
   MOVE_PCT: 2.5,            // 기준 1: 전일 대비 등락률 절대값
@@ -272,6 +277,7 @@ function normalizeModule(m) {
     avg_price_usd: num(m.avg_price_usd),
     roi_pct: num(m.roi_pct),
     base_usd: num(m.base_usd),
+    day_start_equity_usd: num(m.day_start_equity_usd),
     realized_pnl_usd: num(m.realized_pnl_usd),
     peak_price_usd: num(m.peak_price_usd),
     split_1st_pct: num(m.split_1st_pct),
@@ -292,11 +298,17 @@ async function loadWatchlist() {
   return data || [];
 }
 
-async function loadTodayLogs() {
-  // trade_logs는 매일 리셋 때 비워지므로 테이블 전체 = 오늘 세션 로그
+async function loadRecentLogs() {
+  // 최근 3,000건 (보유 포지션의 물타기·불타기·분할익절 단계 계산은 날짜를 넘어 이어짐)
   const data = checkDb('trade_logs 조회',
-    await supabase.from('trade_logs').select('id, module_id, ticker, action_type, created_at').order('created_at', { ascending: true }).limit(5000));
-  return data || [];
+    await supabase.from('trade_logs').select('id, module_id, ticker, action_type, created_at')
+      .order('created_at', { ascending: false }).limit(3000));
+  return (data || []).reverse();
+}
+// 오늘 세션(마지막 일일 결산/리셋 이후) 로그만
+function sessionLogs(logs, sessionStartIso) {
+  const t = sessionStartIso ? new Date(sessionStartIso).getTime() : 0;
+  return logs.filter((l) => new Date(l.created_at).getTime() >= t);
 }
 
 async function updateModule(id, patch, label) {
@@ -542,7 +554,7 @@ function moduleScore(m, a) {
 // ---------------------------------------------------------------------
 // 7. PRE-STEP — 데일리 자동 초기화
 // ---------------------------------------------------------------------
-async function dailyReset(modules, prevSessionDate, todayKst) {
+async function dailyReset(modules, prevSessionDate, todayKst, sessionStartIso) {
   console.log(`\n🔄 [PRE-STEP] 데일리 리셋 시작 — 이전 세션: ${prevSessionDate || '(없음/최초 실행)'} → 오늘 세션: ${todayKst}`);
 
   // 1) 전일 스냅샷 (최초 실행 / 주말 세션이면 기록할 장이 없으므로 생략)
@@ -553,7 +565,7 @@ async function dailyReset(modules, prevSessionDate, todayKst) {
     console.log(`   ℹ 이전 세션 ${prevSessionDate}는 주말(미국장 없음) — 성적 스냅샷 생략`);
   } else if (prevSessionDate) {
     const held = modules.filter((m) => m.shares > 0);
-    const ctxLogsForSnapshot = await loadTodayLogs();
+    const ctxLogsForSnapshot = sessionLogs(await loadRecentLogs(), sessionStartIso);
     const finalQuotes = held.length ? await fetchQuotes([...new Set(held.map((m) => m.holding_ticker))]) : new Map();
     const rows = modules.map((m) => {
       // 보유분은 최종 시세로 평가, 0주는 실현손익만 반영
@@ -561,11 +573,14 @@ async function dailyReset(modules, prevSessionDate, todayKst) {
       const q = finalQuotes.get(m.holding_ticker);
       if (m.shares > 0 && q) roi = accountRoi(m, m.cash_usd, m.shares, q.c);
       const tradedTickers = [...new Set(ctxLogsForSnapshot.filter((l) => l.module_id === m.id && l.action_type?.startsWith('BUY')).map((l) => l.ticker))];
+      const equity = m.cash_usd + (m.shares > 0 ? m.shares * (q ? q.c : m.invested_usd / m.shares) : 0);
       return {
         trade_date: prevSessionDate,
         module_id: m.id,
         holding_ticker: m.shares > 0 ? m.holding_ticker : (tradedTickers.length ? `${tradedTickers.join('→')}(청산)` : CASH_LABEL),
         final_roi_pct: round(roi, 4),
+        equity_usd: round(equity, 2),
+        cum_roi_pct: round(roi, 4),
       };
     });
     checkDb('daily_summaries 스냅샷 저장',
@@ -578,7 +593,7 @@ async function dailyReset(modules, prevSessionDate, todayKst) {
   // 2) 6개 모듈 시작 자본 현금관망 리셋 (필터·분할비율 설정은 유지)
   checkDb('modules 데일리 리셋',
     await supabase.from('modules').update({
-      cash_usd: START_CASH_USD, base_usd: START_CASH_USD, invested_usd: 0, holding_ticker: CASH_LABEL,
+      cash_usd: START_CASH_USD, base_usd: START_CASH_USD, day_start_equity_usd: START_CASH_USD, invested_usd: 0, holding_ticker: CASH_LABEL,
       shares: 0, avg_price_usd: 0, roi_pct: 0, realized_pnl_usd: 0, peak_price_usd: 0,
     }).gte('id', 1));
 
@@ -593,14 +608,75 @@ async function dailyReset(modules, prevSessionDate, todayKst) {
 
   // 5) 오늘 날짜 기록 → 하루 1회 보장
   await setState('last_reset_date', todayKst);
+  await setState('last_reset_at', new Date().toISOString());
   console.log(`✅ [DAILY RESET 완료] ${todayKst} — 6개 모듈 ${usd(START_CASH_USD)} × 6 = ${usd(START_CASH_USD * 6)} 재시작\n`);
+}
+
+// 누적 모드 최초 시작 (1회): 전 모듈 START_CASH_USD 로 출발, 이전 시험 기록 정리
+async function cumulativeGenesis(todayKst) {
+  console.log(`\n🌱 [누적 운용 시작] ${todayKst} — 6개 모듈 ${usd(START_CASH_USD)} × 6 = ${usd(START_CASH_USD * 6)} 로 출발 (이후 리셋 없음)`);
+  checkDb('modules 누적 시작 초기화',
+    await supabase.from('modules').update({
+      cash_usd: START_CASH_USD, base_usd: START_CASH_USD, day_start_equity_usd: START_CASH_USD,
+      invested_usd: 0, holding_ticker: CASH_LABEL, shares: 0, avg_price_usd: 0, roi_pct: 0,
+      realized_pnl_usd: 0, peak_price_usd: 0,
+    }).gte('id', 1));
+  checkDb('이전 시험 로그 삭제', await supabase.from('trade_logs').delete().gte('id', 0));
+  checkDb('이전 시험 성적 삭제', await supabase.from('daily_summaries').delete().gte('id', 0));
+  const now = new Date().toISOString();
+  checkDb('누적 운용 상태 저장', await supabase.from('system_state').upsert([
+    { key: 'cumulative_start_date', value: todayKst },
+    { key: 'last_reset_date', value: todayKst },
+    { key: 'last_reset_at', value: now },
+    ...Object.keys(MODULE_PROFILES).map((id) => ({ key: `llm_hold_until_m${id}`, value: '' })),
+  ], { onConflict: 'key' }));
+  console.log('✅ [누적 운용 시작 완료]\n');
+}
+
+// 누적 모드 일일 결산 (매일 1회): 포지션·현금·로그는 그대로 두고, 전일 성적만 기록
+async function dailyClose(modules, prevSessionDate, todayKst) {
+  console.log(`\n📒 [일일 결산] 이전 세션 ${prevSessionDate || '-'} 마감 → 오늘 세션 ${todayKst} (보유 종목·현금은 그대로 이어감)`);
+  const weekend = SKIP_WEEKEND_SESSIONS && isWeekendSessionKst(prevSessionDate);
+  const held = modules.filter((m) => m.shares > 0);
+  const finalQuotes = held.length ? await fetchQuotes([...new Set(held.map((m) => m.holding_ticker))]) : new Map();
+  const rows = [];
+  for (const m of modules) {
+    const q = finalQuotes.get(m.holding_ticker);
+    const px = m.shares > 0 ? (q ? q.c : m.invested_usd / m.shares) : 0;
+    const equity = round(m.cash_usd + m.shares * px, 2);
+    const dayStart = num(m.day_start_equity_usd) > 0 ? num(m.day_start_equity_usd) : moduleBase(m);
+    const dailyRoi = dayStart > 0 ? ((equity - dayStart) / dayStart) * 100 : 0;
+    const cumRoi = accountRoi(m, m.cash_usd, m.shares, px);
+    if (prevSessionDate && !weekend) {
+      rows.push({
+        trade_date: prevSessionDate, module_id: m.id,
+        holding_ticker: m.shares > 0 ? m.holding_ticker : CASH_LABEL,
+        final_roi_pct: round(dailyRoi, 4), equity_usd: equity, cum_roi_pct: round(cumRoi, 4),
+      });
+    }
+    await updateModule(m.id, { day_start_equity_usd: equity }, '일일 결산 기준자산 갱신');
+    m.day_start_equity_usd = equity;
+  }
+  if (rows.length) {
+    checkDb('daily_summaries 일일 결산 저장',
+      await supabase.from('daily_summaries').upsert(rows, { onConflict: 'trade_date,module_id', ignoreDuplicates: true }));
+    rows.forEach((r) => console.log(`   📸 #${r.module_id} ${r.holding_ticker} 일간 ${pctStr(r.final_roi_pct)} | 누적 ${pctStr(r.cum_roi_pct)} | 총자산 ${usd(r.equity_usd)}`));
+  } else {
+    console.log(`   ℹ ${weekend ? '주말 세션(미국장 없음)' : '기록할 이전 세션 없음'} — 성적 기록 생략`);
+  }
+  await setState('last_reset_date', todayKst);
+  await setState('last_reset_at', new Date().toISOString());
+  console.log('✅ [일일 결산 완료]\n');
 }
 
 // ---------------------------------------------------------------------
 // 8. 사전 작업 — 보유 계좌 실시간 평가 동기화
 // ---------------------------------------------------------------------
-// 모듈의 당일 원금 (리셋 때 받은 자본, base_usd). 컬럼이 비어 있으면 현금 + 원가로 추정
+// 수익률 기준 원금 (base_usd): 누적 모드 = 최초 시작 자본, 데일리 모드 = 당일 시작 자본
 const moduleBase = (m) => (num(m.base_usd) > 0 ? num(m.base_usd) : m.cash_usd + m.shares * m.avg_price_usd);
+// 매수 금액 기준 자본 = 현금 + 보유 원가 = 시작 자본 + 지금까지 '확정된' 손익 (미실현 평가손익은 제외)
+//  → 익절하면 다음 매수가 커지고, 손절하면 작아진다
+const sizingCapital = (m) => m.cash_usd + m.shares * m.avg_price_usd;
 
 // 계좌 수익률 = (현금 + 보유 평가액 - 원금) / 원금 → 실현손익 + 미실현손익 모두 반영
 //  0주 수익률 방어: 0주면 시세를 전혀 쓰지 않고 (현금 - 원금)만 반영 → 매매가 없었다면 정확히 0.00%
@@ -684,7 +760,8 @@ async function executeBuy(m, a, n, actionType, reason, ctx, jev) {
     price: round(a.c, 4), reason, jev_score: jev, trigger_type: triggerText(a),
   };
   await insertLog(row);
-  ctx.logs.push({ ...row, created_at: new Date().toISOString() });
+  const rec = { ...row, created_at: new Date().toISOString() };
+  ctx.logs.push(rec); ctx.session.push(rec);
   ctx.trades++;
   console.log(`   🟥 #${m.id} ${actionType} ${a.symbol} ${n}주 @ ${usd(a.c)} (=${usd(cost)}) | 잔여현금 ${usd(newCash)}`);
   return true;
@@ -716,7 +793,8 @@ async function executeSell(m, a, n, actionType, reason, ctx) {
     jev_score: a.jevScore, trigger_type: triggerText(a),
   };
   await insertLog(row);
-  ctx.logs.push({ ...row, created_at: new Date().toISOString() });
+  const rec = { ...row, created_at: new Date().toISOString() };
+  ctx.logs.push(rec); ctx.session.push(rec);
   ctx.trades++;
   console.log(`   🟦 #${m.id} ${actionType} ${a.symbol} ${n}주 @ ${usd(a.c)} (=${usd(proceeds)}, 실현 ${usdSigned(pnl)}) | 잔여 ${newShares}주 · 현금 ${usd(newCash)}`);
   return true;
@@ -724,7 +802,7 @@ async function executeSell(m, a, n, actionType, reason, ctx) {
 
 async function tryEntry(m, analyses, ctx) {
   const prof = MODULE_PROFILES[m.id];
-  const soldToday = new Set(ctx.logs.filter((l) => l.module_id === m.id && l.action_type?.startsWith('SELL')).map((l) => l.ticker));
+  const soldToday = new Set(ctx.session.filter((l) => l.module_id === m.id && l.action_type?.startsWith('SELL')).map((l) => l.ticker));
   if (soldToday.size && !prof.reentry) {
     console.log(`   · #${m.id} 오늘 이미 청산 완료 — 이 모듈은 당일 재진입 없음`);
     return;
@@ -742,7 +820,7 @@ async function tryEntry(m, analyses, ctx) {
   }
   scored.sort((x, y) => y.ms - x.ms);
   // 분할 1차 예산 안에서 2주 이상 살 수 있는 종목이 있으면 그 종목들만 후보로 (2주 강제매수로 예산 초과 방지)
-  const splitBudget = Math.min(m.cash_usd, moduleBase(m) * (m.split_1st_pct / 100));
+  const splitBudget = Math.min(m.cash_usd, sizingCapital(m) * (m.split_1st_pct / 100));
   const fits = scored.filter(({ a }) => a.c * 2 <= splitBudget);
   if (fits.length) scored.splice(0, scored.length, ...fits);
   if (!scored.length) {
@@ -790,7 +868,7 @@ async function tryEntry(m, analyses, ctx) {
   }
 
   const a = pick.a;
-  const budget = Math.min(m.cash_usd, moduleBase(m) * (m.split_1st_pct / 100));
+  const budget = Math.min(m.cash_usd, sizingCapital(m) * (m.split_1st_pct / 100));
   let n = Math.floor(budget / a.c);
   if (n < 2) n = a.c * 2 <= m.cash_usd ? 2 : 0;     // 최소 2주 원칙
   if (n < 2) { console.log(`   · #${m.id} ${a.symbol} 2주 매수 불가 — 스킵`); return; }
@@ -856,7 +934,7 @@ async function manageHolding(m, a, ctx) {
       ? (lvl != null && gain <= lvl && a.c >= a.putWall)
       : (p.waterAtPutWall && done === 0 && gain < 0 && a.nearPutWall);
     if (hit) {
-      const n = Math.floor(Math.min(m.cash_usd, moduleBase(m) * (m.split_water_pct / 100) / stages) / a.c);
+      const n = Math.floor(Math.min(m.cash_usd, sizingCapital(m) * (m.split_water_pct / 100) / stages) / a.c);
       if (n >= 1) {
         const why = p.water.length ? `물타기 ${done + 1}단계(${lvl}%) & Put Wall ${usd(a.putWall)} 위 지지` : `Put Wall ${usd(a.putWall)} 터치 지지`;
         return executeBuy(m, a, n, 'BUY_WATER', `${head}: ${why} → 추가 매집`, ctx, a.jevScore);
@@ -875,7 +953,7 @@ async function manageHolding(m, a, ctx) {
       ? (lvl != null && gain >= lvl && a.c > a.hvl)
       : (p.pyramidOnHvl && done === 0 && gain > 0 && a.hvlBreakout);
     if (hit) {
-      const n = Math.floor(Math.min(m.cash_usd, moduleBase(m) * (m.split_pyramid_pct / 100) / stages) / a.c);
+      const n = Math.floor(Math.min(m.cash_usd, sizingCapital(m) * (m.split_pyramid_pct / 100) / stages) / a.c);
       if (n >= 1) {
         const why = p.pyramid.length ? `불타기 ${done + 1}단계(+${lvl}%) & HVL ${usd(a.hvl)} 위 유지` : `HVL ${usd(a.hvl)} 상향 돌파`;
         return executeBuy(m, a, n, 'BUY_PYRAMID', `${head}: ${why} → 추가 매집`, ctx, a.jevScore);
@@ -902,7 +980,8 @@ async function registerCooling(analyses, modules, ctx) {
         jev_score: a.jevScore, trigger_type: triggerText(a),
       };
       await insertLog(row);
-      ctx.logs.push({ ...row, created_at: new Date().toISOString() });
+      const rec = { ...row, created_at: new Date().toISOString() };
+      ctx.logs.push(rec); ctx.session.push(rec);
       console.log(`   🧊 #${m.id} ${a.symbol} 냉각기 등록 (${pctStr(a.dp)})`);
     }
   }
@@ -921,22 +1000,32 @@ async function main() {
 
   const state = await loadState();
   let modules = await loadModules();
-  if (!('base_usd' in modules[0]) || !('realized_pnl_usd' in modules[0]) || !('peak_price_usd' in modules[0])) {
-    console.error('❌ [SCHEMA] modules 테이블에 base_usd / realized_pnl_usd / peak_price_usd 컬럼이 없습니다.');
-    console.error('   → Supabase SQL Editor에서 migration_v2.sql 을 먼저 실행하세요.');
+  if (!['base_usd', 'realized_pnl_usd', 'peak_price_usd', 'day_start_equity_usd'].every((k) => k in modules[0])) {
+    console.error('❌ [SCHEMA] modules 테이블에 누적 운용용 컬럼이 없습니다.');
+    console.error('   → Supabase SQL Editor에서 migration_v2.sql(아직 안 했다면) → migration_v3.sql 순서로 실행하세요.');
     process.exit(1);
   }
 
-  // ---------------- PRE-STEP: 데일리 리셋 ----------------
+  // ---------------- PRE-STEP: 누적 시작 / 일일 결산 / 데일리 리셋 ----------------
   let justReset = false;
   const lastReset = state.last_reset_date || '';
-  if (kst.hour >= DAILY_RESET_HOUR_KST && lastReset !== kst.date) {
-    await dailyReset(modules, lastReset, kst.date);
-    state.last_reset_date = kst.date;
+  if (RUN_MODE === 'cumulative' && !state.cumulative_start_date) {
+    await cumulativeGenesis(kst.date);
+    Object.assign(state, { cumulative_start_date: kst.date, last_reset_date: kst.date, last_reset_at: new Date().toISOString() });
     modules = await loadModules();
-    justReset = true;
+    justReset = true;   // 시작 직후 곧바로 첫 매수
+  } else if (kst.hour >= DAILY_RESET_HOUR_KST && lastReset !== kst.date) {
+    if (RUN_MODE === 'cumulative') {
+      await dailyClose(modules, lastReset, kst.date);
+    } else {
+      await dailyReset(modules, lastReset, kst.date, state.last_reset_at);
+      justReset = true;
+    }
+    state.last_reset_date = kst.date;
+    state.last_reset_at = new Date().toISOString();
+    modules = await loadModules();
   } else {
-    console.log(`ℹ [PRE-STEP] 리셋 불필요 (last_reset_date=${lastReset || '-'}, 기준 ${DAILY_RESET_HOUR_KST}:00 KST)`);
+    console.log(`ℹ [PRE-STEP] ${RUN_MODE === 'cumulative' ? '누적 운용 중' : '데일리 모드'} — 결산 불필요 (마지막 ${lastReset || '-'}, 기준 ${DAILY_RESET_HOUR_KST}:00 KST)`);
   }
 
   // ---------------- 사전 작업: 시세 & 평가 ----------------
@@ -949,7 +1038,8 @@ async function main() {
   console.log(`   시세 정상 ${quotes.size}/${symbols.length}`);
   await syncHoldings(modules, quotes);
 
-  const ctx = { logs: await loadTodayLogs(), trades: 0, state };
+  const allLogs = await loadRecentLogs();
+  const ctx = { logs: allLogs, session: sessionLogs(allLogs, state.last_reset_at), trades: 0, state };
 
   if (SKIP_WEEKEND_SESSIONS && isWeekendSessionKst(state.last_reset_date)) {
     await finish(t0, kst, `WEEKEND_SESSION(매매 없음) | quotes ${quotes.size}`);
@@ -961,7 +1051,7 @@ async function main() {
     await finish(t0, kst, `EVAL_ONLY(장외) | quotes ${quotes.size}`);
     return;
   }
-  if (justReset && !market.open) console.log('ℹ 리셋 직후 첫 실행 — 장외이지만 최신 종가 기준으로 당일 첫 매수 진행');
+  if (justReset && !market.open) console.log('ℹ 시작/리셋 직후 첫 실행 — 장외이지만 최신 종가 기준으로 첫 매수 진행');
 
   // ---------------- STEP 0: 발동 기준 판독 ----------------
   const analyses = [...quotes.values()].map((q) => baseAnalysis(q, metaMap.get(q.symbol), heldSet));
@@ -1031,6 +1121,7 @@ async function finish(t0, kst, status) {
     { key: 'last_engine_run', value: new Date().toISOString() },
     { key: 'last_engine_status', value: summary },
     { key: 'start_cash_usd', value: String(START_CASH_USD) },        // 대시보드 총예산 표시용
+    { key: 'run_mode', value: RUN_MODE },
     { key: 'daily_reset_hour_kst', value: String(DAILY_RESET_HOUR_KST) },
     { key: 'module_profiles', value: JSON.stringify(Object.fromEntries(Object.keys(MODULE_PROFILES).map((id) => [id, profileSummary(Number(id))]))) },
   ], { onConflict: 'key' }), { fatal: false });
