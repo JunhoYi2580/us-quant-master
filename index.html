@@ -266,7 +266,7 @@
   <section class="panel" id="panel-perf">
     <div class="toolbar">
       <select class="inp" id="perfMonth"></select>
-      <span class="note">매일 아침 일일 결산 때 기록된 모듈별 일간 수익률 · 마감 총자산 (주말 세션 제외)</span>
+      <span class="note" id="perfNote">매일 아침 일일 결산 때 기록된 모듈별 일간 수익률 · 마감 총자산 (주말 세션 제외)</span>
     </div>
     <div class="perf-grid" id="perfCards"></div>
     <div class="chart-box"><canvas id="perfChart"></canvas></div>
@@ -742,8 +742,15 @@ async function deleteWatch(sym) {
 /* =====================================================================
    렌더링 — 탭 3: 성적표
    ===================================================================== */
+// 누적 운용 시작일 이후 성적만 사용 (그 이전 시험 기록은 제외)
+function perfRows() {
+  const start = isCumulative() ? S.sys.cumulative_start_date : '';
+  return start ? S.summaries.filter((r) => String(r.trade_date) >= start) : S.summaries;
+}
+
 function renderPerf() {
-  const months = [...new Set(S.summaries.map((r) => String(r.trade_date).slice(0, 7)))].sort().reverse();
+  const summaries = perfRows();
+  const months = [...new Set(summaries.map((r) => String(r.trade_date).slice(0, 7)))].sort().reverse();
   const sel = $('#perfMonth');
   if (!months.length) {
     sel.innerHTML = '<option>기록 없음</option>';
@@ -754,9 +761,12 @@ function renderPerf() {
     return;
   }
   if (!months.includes(S.perfMonth)) S.perfMonth = months[0];
+  if (isCumulative() && S.sys.cumulative_start_date) {
+    $('#perfNote').textContent = `누적 운용 시작일 ${S.sys.cumulative_start_date} 이후 · 매일 아침 일일 결산 때 기록된 일간 수익률 · 마감 총자산 (주말 세션 제외)`;
+  }
   sel.innerHTML = months.map((m) => `<option value="${m}" ${m === S.perfMonth ? 'selected' : ''}>${m.replace('-', '년 ')}월</option>`).join('');
 
-  const rows = S.summaries.filter((r) => String(r.trade_date).startsWith(S.perfMonth));
+  const rows = summaries.filter((r) => String(r.trade_date).startsWith(S.perfMonth));
   const dates = [...new Set(rows.map((r) => String(r.trade_date)))].sort();
   const byMod = {};
   for (const m of S.modules) byMod[m.id] = { m, list: [] };
@@ -770,7 +780,7 @@ function renderPerf() {
     const avg = days ? v.reduce((a, b) => a + b, 0) / days : 0;
     const wins = v.filter((x) => x > 0).length;
     const traded = list.filter((r) => r.holding_ticker && r.holding_ticker !== CASH_LABEL).length;
-    const all = S.summaries.filter((r) => r.module_id === m.id);
+    const all = summaries.filter((r) => r.module_id === m.id);
     const last = all[all.length - 1];
     const overall = last && last.cum_roi_pct != null ? num(last.cum_roi_pct) : null;
     return `<div class="pcard">
